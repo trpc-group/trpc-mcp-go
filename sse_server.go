@@ -527,14 +527,27 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	stream.SendComment("connection established")
 
 	// Start notification handler.
-	go handleNotifications(ctx, s.logger, w, flusher, session)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		handleNotifications(ctx, s.logger, w, flusher, session)
+	}()
 
 	// Start event queue handler.
-	go handleEventQueue(ctx, s.logger, w, flusher, session)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		handleEventQueue(ctx, s.logger, w, flusher, session)
+	}()
 
 	// Start keep-alive handler.
 	if s.keepAlive {
-		go handleKeepAlive(ctx, s.logger, w, flusher, session, s.keepAliveInterval)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			handleKeepAlive(ctx, s.logger, w, flusher, session, s.keepAliveInterval)
+		}()
 	}
 
 	// Wait for connection to close.
@@ -549,6 +562,11 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	// Clean up resources.
 	closeSessionDone(s.logger, session)
+	// Wait for the writer goroutines to observe the closed session and stop
+	// touching the ResponseWriter before ServeHTTP returns. net/http forbids
+	// writing to the ResponseWriter after ServeHTTP returns; without this wait
+	// the goroutines race with net/http finalizing the response.
+	wg.Wait()
 	s.sessions.Delete(sessionID)
 	s.logger.Debugf("Cleaned up session %s", sessionID)
 }
