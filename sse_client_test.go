@@ -13,10 +13,51 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSSEReadErrorsDuringClose(t *testing.T) {
+	for _, closing := range []bool{false, true} {
+		name := "unexpected read error"
+		if closing {
+			name = "client close"
+		}
+		t.Run(name, func(t *testing.T) {
+			logger := &sseReadErrorLogger{Logger: GetDefaultLogger()}
+			transport := &sseClientTransport{logger: logger}
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			transport.sseConn.bodyClose = reader.Close
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				transport.readSSE(reader)
+			}()
+			if closing {
+				require.NoError(t, transport.close())
+			} else {
+				require.NoError(t, writer.CloseWithError(io.ErrUnexpectedEOF))
+			}
+			select {
+			case <-done:
+				require.Equal(t, !closing, logger.logged)
+			case <-time.After(time.Second):
+				t.Fatal("SSE reader did not stop")
+			}
+		})
+	}
+}
+
+type sseReadErrorLogger struct {
+	Logger
+	logged bool
+}
+
+func (l *sseReadErrorLogger) Errorf(string, ...interface{}) { l.logged = true }
 
 // TestWithServiceName_SSETransport tests that WithServiceName option correctly configures
 // the serviceName field in SSE transport.

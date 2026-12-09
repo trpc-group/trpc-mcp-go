@@ -225,6 +225,9 @@ func (t *sseClientTransport) readSSE(body io.ReadCloser) {
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
+			if t.closed.Load() {
+				return
+			}
 			if err == io.EOF {
 				// Process any pending event before exit.
 				if eventType != "" && eventData != "" {
@@ -345,30 +348,27 @@ func (t *sseClientTransport) handleResponse(data string) {
 
 	// Get the response ID as a string.
 	idStr := fmt.Sprintf("%v", response.ID)
-
-	// Find the corresponding response channel.
-	t.responsesMu.RLock()
-	responseChan, ok := t.responses[idStr]
-	t.responsesMu.RUnlock()
-
-	if !ok {
-		if t.logger != nil {
-			t.logger.Debugf("Received response for unknown request ID: %s", idStr)
-		}
-		return
-	}
-
-	// Parse the raw message.
 	rawMsg := json.RawMessage(data)
 
-	// Send the response on the channel.
-	select {
-	case responseChan <- &rawMsg:
-		// Response sent successfully.
-	default:
-		if t.logger != nil {
-			t.logger.Errorf("Response channel for ID %s is full or closed", idStr)
+	// Keep the channel open until delivery completes.
+	delivered := false
+	t.responsesMu.RLock()
+	responseChan, ok := t.responses[idStr]
+	if ok {
+		select {
+		case responseChan <- &rawMsg:
+			delivered = true
+		default:
 		}
+	}
+	t.responsesMu.RUnlock()
+	if t.logger == nil {
+		return
+	}
+	if !ok {
+		t.logger.Debugf("Received response for unknown request ID: %s", idStr)
+	} else if !delivered {
+		t.logger.Errorf("Response channel for ID %s is full", idStr)
 	}
 }
 
@@ -578,6 +578,10 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 
 	// Register the response channel.
 	t.responsesMu.Lock()
+	if t.closed.Load() {
+		t.responsesMu.Unlock()
+		return nil, errors.New("transport is closed")
+	}
 	t.responses[idStr] = responseChan
 	t.responsesMu.Unlock()
 

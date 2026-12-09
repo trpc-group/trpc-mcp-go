@@ -9,9 +9,11 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -357,6 +359,131 @@ func TestHTTPBeforeRequestError(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("Expected error from HTTPBeforeRequest, got nil")
+	}
+}
+
+func TestTerminateSessionUsesHTTPRequestOptions(t *testing.T) {
+	const token = "Bearer session-test"
+	type authKey struct{}
+	server := NewServer("test", "1.0", WithServerPath("/mcp"), WithPostSSEEnabled(false))
+	serverHandler := server.Handler()
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != token || r.Header.Get("X-Custom-Handler") != "used" {
+			http.Error(w, "missing request options", http.StatusUnauthorized)
+			return
+		}
+		serverHandler.ServeHTTP(w, r)
+	}))
+	defer endpoint.Close()
+	client, err := NewClient(endpoint.URL+"/mcp", Implementation{Name: "test", Version: "1.0"},
+		WithProtocolVersion(ProtocolVersion_2025_03_26),
+		WithClientGetSSEEnabled(false),
+		WithHTTPReqHandler(sessionTestRequestHandler{}),
+		WithHTTPBeforeRequest(func(ctx context.Context, req *http.Request) error {
+			if value, ok := ctx.Value(authKey{}).(string); ok {
+				req.Header.Set("Authorization", value)
+			}
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), authKey{}, token), time.Second)
+	defer cancel()
+	_, err = client.Initialize(ctx, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, client.GetSessionID())
+	require.NoError(t, client.TerminateSession(ctx))
+	require.Empty(t, client.GetSessionID())
+}
+
+type sessionTestRequestHandler struct{}
+
+func (sessionTestRequestHandler) Handle(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+	req.Header.Set("X-Custom-Handler", "used")
+	return client.Do(req.WithContext(ctx))
+}
+
+func TestInitializeCleansUpOnNotificationFailure(t *testing.T) {
+	cleanupFailure := errors.New("test DELETE hook failure")
+	for _, mode := range []string{"HTTP rejection", "canceled context", "cleanup error"} {
+		t.Run(mode, func(t *testing.T) {
+			type authKey struct{}
+			const token = "test-token"
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), authKey{}, token))
+			defer cancel()
+			var posts, deletes atomic.Int32
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deletes.Add(1)
+					assert.Equal(t, "issued-session", r.Header.Get("Mcp-Session-Id"))
+					assert.Equal(t, token, r.Header.Get("Authorization"))
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				var request JSONRPCRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					http.Error(w, "invalid JSON", http.StatusBadRequest)
+					return
+				}
+				if request.Method != MethodInitialize {
+					http.Error(w, "notification rejected", http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Mcp-Session-Id", "issued-session")
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(JSONRPCResponse{
+					JSONRPC: JSONRPCVersion, ID: request.ID,
+					Result: InitializeResult{
+						ProtocolVersion: ProtocolVersion_2025_03_26,
+						ServerInfo:      Implementation{Name: "test", Version: "1.0"},
+					},
+				})
+			}))
+			defer endpoint.Close()
+			client, err := NewClient(endpoint.URL, Implementation{Name: "test", Version: "1.0"},
+				WithClientGetSSEEnabled(false),
+				WithHTTPBeforeRequest(func(reqCtx context.Context, req *http.Request) error {
+					if req.Method == http.MethodDelete {
+						_, bounded := reqCtx.Deadline()
+						assert.True(t, bounded)
+						assert.NoError(t, reqCtx.Err())
+						if mode == "cleanup error" {
+							return cleanupFailure
+						}
+					}
+					if req.Method == http.MethodPost && posts.Add(1) == 2 && mode == "canceled context" {
+						cancel()
+						return context.Canceled
+					}
+					if value, ok := reqCtx.Value(authKey{}).(string); ok {
+						req.Header.Set("Authorization", value)
+					}
+					return nil
+				}),
+			)
+			require.NoError(t, err)
+			defer client.Close()
+			result, err := client.Initialize(ctx, nil)
+			require.Nil(t, result)
+			require.ErrorContains(t, err, "failed to send initialized notification")
+			switch mode {
+			case "HTTP rejection":
+				require.ErrorContains(t, err, "notification returned status 403")
+			case "canceled context":
+				require.ErrorIs(t, err, context.Canceled)
+			case "cleanup error":
+				require.ErrorContains(t, err, "notification returned status 403")
+				require.ErrorIs(t, err, cleanupFailure)
+			}
+			if mode == "cleanup error" {
+				require.Zero(t, deletes.Load())
+			} else {
+				require.EqualValues(t, 1, deletes.Load())
+			}
+			require.Empty(t, client.GetSessionID())
+			require.Equal(t, StateDisconnected, client.GetState())
+		})
 	}
 }
 

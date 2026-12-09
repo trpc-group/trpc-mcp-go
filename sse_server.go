@@ -480,13 +480,20 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions.Store(sessionID, session)
 
+	// Apply context function.
+	ctx := r.Context()
+	subscribeAttempted := false
 	defer func() {
 		session.close()
 		s.sessions.CompareAndDelete(sessionID, session)
+		if subscribeAttempted {
+			// Let unsubscribe finish after the request ends and the local
+			// session stops accepting messages.
+			unsubCtx, cancel := context.WithTimeout(icontext.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			s.tryUnsubscribe(unsubCtx, sessionID)
+		}
 	}()
-
-	// Apply context function.
-	ctx := r.Context()
 	if s.contextFunc != nil {
 		ctx = s.contextFunc(ctx, r)
 	}
@@ -499,15 +506,8 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	// Subscribe to distributed SessionPubSub if configured.
 	if s.sessionPubSub != nil {
+		subscribeAttempted = true
 		s.trySubscribe(ctx, sessionID)
-		defer func() {
-			// Use a detached context with timeout to ensure unsubscribe has a chance
-			// to complete even if the request context is already canceled.
-			detached := icontext.WithoutCancel(context.Background())
-			unsubCtx, cancel := context.WithTimeout(detached, 5*time.Second)
-			defer cancel()
-			s.tryUnsubscribe(unsubCtx, sessionID)
-		}()
 	}
 
 	// Keep all writes on the request goroutine. Once this handler returns,
@@ -1018,6 +1018,7 @@ func (s *SSEServer) processRequestAsync(ctx context.Context, request *JSONRPCReq
 		select {
 		case session.eventQueue <- event:
 			// Successfully queued
+		case <-session.done:
 		default:
 			s.logger.Errorf("Failed to queue error response: event queue full for session %s", session.sessionID)
 		}
@@ -1272,6 +1273,8 @@ func (s *SSEServer) sendNotificationToSession(sessionID string, notification *JS
 	select {
 	case session.notificationChannel <- notification:
 		return nil
+	case <-session.done:
+		return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	default:
 		return fmt.Errorf("notification channel full")
 	}
@@ -1503,6 +1506,8 @@ func (s *SSEServer) SendRequest(ctx context.Context, sessionID string, request *
 	event := formatSSEEvent("message", requestBytes)
 	select {
 	case session.eventQueue <- event:
+	case <-session.done:
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	case <-ctx.Done():
 		return nil, fmt.Errorf("context done while sending request: %w", ctx.Err())
 	default:
@@ -1515,6 +1520,8 @@ func (s *SSEServer) SendRequest(ctx context.Context, sessionID string, request *
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-session.done:
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	case response := <-resultChan:
 		return response, nil
 	case <-time.After(30 * time.Second):

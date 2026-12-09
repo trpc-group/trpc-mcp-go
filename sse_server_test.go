@@ -69,6 +69,80 @@ func TestSSEServerWaitsForActiveWriteBeforeReturning(t *testing.T) {
 	}
 }
 
+func TestSSEServerRetiresSessionBeforeUnsubscribe(t *testing.T) {
+	const sessionID = "test-session"
+	pubSub := &blockingSessionUnsubscribe{
+		unsubscribing: make(chan context.Context, 1),
+		release:       make(chan struct{}),
+	}
+	server := NewSSEServer("test", "1.0", WithKeepAlive(false), WithSessionPubSub(pubSub),
+		WithSSESessionIDGenerator(customSessionIDGenerator(func(*http.Request) string { return sessionID })))
+	type valueKey struct{}
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), valueKey{}, "keep"))
+	done := make(chan struct{})
+	defer func() {
+		cancel()
+		close(pubSub.release)
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("SSE handler did not exit")
+		}
+	}()
+	go func() {
+		defer close(done)
+		server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/sse", nil).WithContext(ctx))
+	}()
+	var session *sseSession
+	require.Eventually(t, func() bool {
+		value, ok := server.sessions.Load(sessionID)
+		if ok {
+			session = value.(*sseSession)
+		}
+		return ok
+	}, time.Second, time.Millisecond)
+	cancel()
+	select {
+	case cleanup := <-pubSub.unsubscribing:
+		_, hasDeadline := cleanup.Deadline()
+		require.True(t, hasDeadline)
+		require.NoError(t, cleanup.Err())
+		require.Equal(t, "keep", cleanup.Value(valueKey{}))
+	case <-time.After(time.Second):
+		t.Fatal("unsubscribe did not start")
+	}
+
+	_, exists := server.sessions.Load(sessionID)
+	require.False(t, exists)
+	require.ErrorIs(t, server.handleSessionMessage(context.Background(), sessionID, nil), ErrSessionNotFound)
+	select {
+	case <-session.done:
+	default:
+		t.Fatal("session was still open during unsubscribe")
+	}
+}
+
+type blockingSessionUnsubscribe struct {
+	unsubscribing chan context.Context
+	release       chan struct{}
+}
+
+func (*blockingSessionUnsubscribe) Subscribe(context.Context, string, SessionMessageHandler) error {
+	return nil
+}
+
+func (*blockingSessionUnsubscribe) Publish(context.Context, string, []byte) error { return nil }
+
+func (p *blockingSessionUnsubscribe) Unsubscribe(ctx context.Context, _ string) error {
+	p.unsubscribing <- ctx
+	select {
+	case <-p.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 type blockingSSEWriter struct {
 	*httptest.ResponseRecorder
 	writing chan struct{}
@@ -415,14 +489,14 @@ func (g *testSessionIDGenerator) GenerateSessionID(r *http.Request) string {
 
 // mockSessionPubSub is a mock implementation of SessionPubSub for testing.
 type mockSessionPubSub struct {
-	subscriptions map[string]SessionMessageHandler
-	published     []mockPublishedMessage
-	subscribeCalls int
+	subscriptions    map[string]SessionMessageHandler
+	published        []mockPublishedMessage
+	subscribeCalls   int
 	unsubscribeCalls int
-	publishCalls int
-	subscribeErr error
-	unsubscribeErr error
-	publishErr error
+	publishCalls     int
+	subscribeErr     error
+	unsubscribeErr   error
+	publishErr       error
 }
 
 type mockPublishedMessage struct {

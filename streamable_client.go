@@ -663,6 +663,9 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 	}
 
 	// Check status code
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return fmt.Errorf("%w: notification returned status %d", ErrHTTPRequestFailed, httpResp.StatusCode)
+	}
 	if httpResp.StatusCode != http.StatusAccepted {
 		bodyBytes, bodyErr := io.ReadAll(httpResp.Body)
 		if bodyErr != nil {
@@ -1042,8 +1045,12 @@ func (t *streamableHTTPClientTransport) terminateSession(ctx context.Context) er
 		}
 	}
 
-	// Send request
-	httpResp, err := t.httpClient.Do(httpReq)
+	if t.client != nil {
+		if err := t.client.applyHTTPBeforeRequest(ctx, httpReq); err != nil {
+			return fmt.Errorf("HTTP before-request failed: %w", err)
+		}
+	}
+	httpResp, err := t.httpReqHandler.Handle(ctx, t.httpClient, httpReq)
 	if err != nil {
 		return fmt.Errorf("HTTP request failed: %w", err)
 	}

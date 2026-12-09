@@ -9,13 +9,16 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	icontext "trpc.group/trpc-go/trpc-mcp-go/internal/context"
 	"trpc.group/trpc-go/trpc-mcp-go/internal/errors"
 	"trpc.group/trpc-go/trpc-mcp-go/internal/retry"
 )
@@ -379,7 +382,7 @@ func (c *Client) setState(state State) {
 }
 
 // Initialize initializes the client connection.
-func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (*InitializeResult, error) {
+func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (_ *InitializeResult, err error) {
 	// Check if already initialized.
 	if c.initialized {
 		return nil, errors.ErrAlreadyInitialized
@@ -388,6 +391,22 @@ func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (*I
 	if c.usesStatelessProtocol() {
 		return c.discover(ctx, initReq)
 	}
+
+	defer func() {
+		if err != nil && c.GetSessionID() != "" {
+			cleanup, cancel := context.WithTimeout(icontext.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if cleanupErr := c.TerminateSession(cleanup); cleanupErr != nil {
+				// Retrying initialization must start a fresh session.
+				c.transport.setSessionID("")
+				cleanupErr = fmt.Errorf("terminate failed MCP initialization session: %w", cleanupErr)
+				if c.transportConfig != nil && c.transportConfig.logger != nil {
+					c.transportConfig.logger.Warnf("%v", cleanupErr)
+				}
+				err = stderrors.Join(err, cleanupErr)
+			}
+		}
+	}()
 
 	// Create request.
 	requestID := c.requestID.Add(1)
@@ -433,7 +452,7 @@ func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (*I
 	// Send initialized notification.
 	if err := c.SendInitialized(ctx); err != nil {
 		c.setState(StateDisconnected)
-		return nil, fmt.Errorf("failed to send initialized notification: %v", err)
+		return nil, fmt.Errorf("failed to send initialized notification: %w", err)
 	}
 
 	// Update state and initialized flag
