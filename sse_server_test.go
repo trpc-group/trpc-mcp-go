@@ -7,12 +7,81 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestSSEServerWaitsForActiveWriteBeforeReturning(t *testing.T) {
+	const sessionID = "test-session"
+	server := NewSSEServer("test", "1.0", WithKeepAlive(false),
+		WithSSESessionIDGenerator(customSessionIDGenerator(func(*http.Request) string { return sessionID })))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writer := &blockingSSEWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		writing:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/sse", nil).WithContext(ctx))
+	}()
+
+	var session *sseSession
+	require.Eventually(t, func() bool {
+		value, ok := server.sessions.Load(sessionID)
+		if ok {
+			session = value.(*sseSession)
+		}
+		return ok
+	}, time.Second, time.Millisecond)
+	session.eventQueue <- "event: message\ndata: test payload\n\n"
+	select {
+	case <-writer.writing:
+	case <-time.After(time.Second):
+		close(writer.release)
+		t.Fatal("SSE write did not start")
+	}
+
+	cancel()
+	select {
+	case <-done:
+		close(writer.release)
+		t.Fatal("SSE handler returned while the response writer was still in use")
+	case <-time.After(50 * time.Millisecond):
+		close(writer.release)
+	}
+	select {
+	case <-done:
+		_, exists := server.sessions.Load(sessionID)
+		require.False(t, exists)
+	case <-time.After(time.Second):
+		t.Fatal("SSE handler did not return")
+	}
+}
+
+type blockingSSEWriter struct {
+	*httptest.ResponseRecorder
+	writing chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingSSEWriter) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte("test payload")) {
+		close(w.writing)
+		<-w.release
+	}
+	return w.ResponseRecorder.Write(data)
+}
 
 func TestSSEServer_UnregisterTools(t *testing.T) {
 	// Create an SSE server

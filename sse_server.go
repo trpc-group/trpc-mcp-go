@@ -48,19 +48,11 @@ type sseSession struct {
 	sessionID           string                    // Session identifier.
 	notificationChannel chan *JSONRPCNotification // Channel for notifications.
 	initialized         atomic.Bool               // Whether the session has been initialized.
-	writeMu             sync.Mutex                // Write mutex to prevent concurrent writes.
+	closeOnce           sync.Once                 // Closes done from shutdown or request cleanup.
 	createdAt           time.Time                 // Session creation time.
 	lastActivity        time.Time                 // Last activity time.
 	data                map[string]interface{}    // Session data.
 	dataMu              sync.RWMutex              // Data mutex.
-}
-
-// sseStream wraps the components required to write SSE responses safely.
-type sseStream struct {
-	logger  Logger
-	writer  http.ResponseWriter
-	flusher http.Flusher
-	mu      *sync.Mutex
 }
 
 // serializedRequest contains all necessary information to process an HTTP
@@ -386,7 +378,7 @@ func (s *SSEServer) Shutdown(ctx context.Context) error {
 		// Close all sessions.
 		s.sessions.Range(func(key, value interface{}) bool {
 			if session, ok := value.(*sseSession); ok {
-				closeSessionDone(s.logger, session)
+				session.close()
 			}
 			s.sessions.Delete(key)
 			return true
@@ -458,7 +450,7 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
+	_, ok := w.(http.Flusher)
 	if !ok {
 		s.logger.Errorf("Streaming not supported by client")
 		http.Error(w, "Streaming not supported", http.StatusInternalServerError)
@@ -470,7 +462,10 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	flusher.Flush()
+	controller := http.NewResponseController(w)
+	if err := controller.Flush(); err != nil {
+		return
+	}
 
 	// Create session.
 	sessionID := s.sessionIDGenerator.GenerateSessionID(r)
@@ -484,6 +479,11 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		data:                make(map[string]interface{}),
 	}
 	s.sessions.Store(sessionID, session)
+
+	defer func() {
+		session.close()
+		s.sessions.CompareAndDelete(sessionID, session)
+	}()
 
 	// Apply context function.
 	ctx := r.Context()
@@ -510,188 +510,60 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	stream := &sseStream{
-		logger:  s.logger,
-		writer:  w,
-		flusher: flusher,
-		mu:      &session.writeMu,
+	// Keep all writes on the request goroutine. Once this handler returns,
+	// net/http owns the writer again.
+	if _, err := fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", s.getMessageEndpointForClient(sessionID)); err != nil {
+		s.logger.Errorf("Error writing SSE endpoint for session %s: %v", sessionID, err)
+		return
 	}
-
-	// Send endpoint event.
-	endpointURL := s.getMessageEndpointForClient(sessionID)
-	if !stream.SendEvent("endpoint", endpointURL) {
+	if _, err := fmt.Fprint(w, ": connection established\n\n"); err != nil {
+		s.logger.Errorf("Error writing SSE comment for session %s: %v", sessionID, err)
+		return
+	}
+	if err := controller.Flush(); err != nil {
 		return
 	}
 
-	// Send initial connection message.
-	stream.SendComment("connection established")
-
-	// Start notification handler.
-	go handleNotifications(ctx, s.logger, w, flusher, session)
-
-	// Start event queue handler.
-	go handleEventQueue(ctx, s.logger, w, flusher, session)
-
-	// Start keep-alive handler.
+	var keepAlive <-chan time.Time
 	if s.keepAlive {
-		go handleKeepAlive(ctx, s.logger, w, flusher, session, s.keepAliveInterval)
+		ticker := time.NewTicker(s.keepAliveInterval)
+		defer ticker.Stop()
+		keepAlive = ticker.C
 	}
-
-	// Wait for connection to close.
-	select {
-	case <-ctx.Done():
-		s.logger.Debugf("Context cancelled for session %s", sessionID)
-	case <-r.Context().Done():
-		s.logger.Debugf("Request context cancelled for session %s", sessionID)
-	case <-session.done:
-		s.logger.Debugf("Session %s closed", sessionID)
-	}
-
-	// Clean up resources.
-	closeSessionDone(s.logger, session)
-	s.sessions.Delete(sessionID)
-	s.logger.Debugf("Cleaned up session %s", sessionID)
-}
-
-// closeSessionDone safely closes the session done channel with panic protection.
-func closeSessionDone(logger Logger, session *sseSession) {
-	defer func() {
-		if r := recover(); r != nil && logger != nil {
-			logger.Errorf("Recovered from panic while closing session %s: %v", session.sessionID, r)
-		}
-	}()
-	if session != nil && session.done != nil {
-		close(session.done)
-	}
-}
-
-// safeFlush flushes the HTTP response writer with panic protection.
-func safeFlush(logger Logger, flusher http.Flusher) {
-	defer func() {
-		if r := recover(); r != nil && logger != nil {
-			logger.Errorf("Recovered from panic while flushing SSE response: %v", r)
-		}
-	}()
-	if flusher != nil {
-		flusher.Flush()
-	}
-}
-
-// SendEvent sends an SSE event and returns whether it is successful.
-func (s *sseStream) SendEvent(eventType, data string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	event := fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, data)
-	if _, err := fmt.Fprint(s.writer, event); err != nil {
-		if s.logger != nil {
-			s.logger.Errorf("Error writing SSE event %s: %v", eventType, err)
-		}
-		return false
-	}
-	safeFlush(s.logger, s.flusher)
-	return true
-}
-
-// SendComment sends an SSE comment frame.
-func (s *sseStream) SendComment(comment string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	fmt.Fprintf(s.writer, ": %s\n\n", comment)
-	safeFlush(s.logger, s.flusher)
-}
-
-// handleNotifications handles notification messages.
-func handleNotifications(ctx context.Context, logger Logger, w http.ResponseWriter, flusher http.Flusher, session *sseSession) {
-	defer func() {
-		if r := recover(); r != nil && logger != nil {
-			logger.Errorf("Recovered from panic in SSE notification handler for session %s: %v", session.sessionID, r)
-		}
-	}()
-
 	for {
+		var event string
 		select {
 		case notification := <-session.notificationChannel:
 			data, err := json.Marshal(notification)
 			if err != nil {
-				logger.Errorf("Error serializing notification: %v", err)
+				s.logger.Errorf("Error serializing notification: %v", err)
 				continue
 			}
-
-			session.writeMu.Lock()
-			fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
-			safeFlush(logger, flusher)
-			session.writeMu.Unlock()
-
+			event = formatSSEEvent("message", data)
+		case event = <-session.eventQueue:
+		case <-keepAlive:
+			event = ": keepalive\n\n"
+		case <-ctx.Done():
+			return
+		case <-r.Context().Done():
+			return
 		case <-session.done:
 			return
-		case <-ctx.Done():
-			if logger != nil {
-				logger.Debugf("Notification handler context done for session %s", session.sessionID)
-			}
+		}
+
+		if _, err := fmt.Fprint(w, event); err != nil {
+			s.logger.Debugf("SSE write stopped for session %s: %v", sessionID, err)
+			return
+		}
+		if err := controller.Flush(); err != nil {
+			s.logger.Debugf("SSE flush stopped for session %s: %v", sessionID, err)
 			return
 		}
 	}
 }
 
-// handleEventQueue handles event queue.
-func handleEventQueue(ctx context.Context, logger Logger, w http.ResponseWriter, flusher http.Flusher, session *sseSession) {
-	defer func() {
-		if r := recover(); r != nil && logger != nil {
-			logger.Errorf("Recovered from panic in SSE event queue handler for session %s: %v", session.sessionID, r)
-		}
-	}()
-
-	for {
-		select {
-		case event := <-session.eventQueue:
-			session.writeMu.Lock()
-			fmt.Fprint(w, event)
-			safeFlush(logger, flusher)
-			session.writeMu.Unlock()
-
-		case <-session.done:
-			logger.Debugf("Event queue handler terminated for session %s", session.sessionID)
-			return
-		case <-ctx.Done():
-			if logger != nil {
-				logger.Debugf("Event queue handler context done for session %s", session.sessionID)
-			}
-			return
-		}
-	}
-}
-
-// handleKeepAlive handles keep-alive messages.
-func handleKeepAlive(ctx context.Context, logger Logger, w http.ResponseWriter, flusher http.Flusher, session *sseSession, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	defer func() {
-		if r := recover(); r != nil && logger != nil {
-			logger.Errorf("Recovered from panic in SSE keepalive handler for session %s: %v", session.sessionID, r)
-		}
-	}()
-
-	for {
-		select {
-		case <-ticker.C:
-			session.writeMu.Lock()
-			fmt.Fprint(w, ": keepalive\n\n")
-			safeFlush(logger, flusher)
-			session.writeMu.Unlock()
-
-		case <-session.done:
-			logger.Debugf("Keepalive handler terminated for session %s", session.sessionID)
-			return
-		case <-ctx.Done():
-			if logger != nil {
-				logger.Debugf("Keepalive handler context done for session %s", session.sessionID)
-			}
-			return
-		}
-	}
+func (s *sseSession) close() {
+	s.closeOnce.Do(func() { close(s.done) })
 }
 
 // handleMessage handles client message requests.
