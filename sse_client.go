@@ -638,7 +638,7 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 			return nil, errors.New("response channel closed")
 		}
 		// Parse the response as a JSON-RPC response.
-		var jsonResp map[string]interface{}
+		var jsonResp map[string]json.RawMessage
 		if err := json.Unmarshal(*rawMsg, &jsonResp); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrResponseParsing, err)
 		}
@@ -650,20 +650,11 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 			return &rawMessage, nil
 		}
 
-		// Extract result part.
-		resultData, ok := jsonResp["result"]
+		result, ok := jsonResp["result"]
 		if !ok {
 			return nil, ErrMissingResultField
 		}
-
-		// Serialize result to JSON.
-		resultBytes, err := json.Marshal(resultData)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrResponseSerialization, err)
-		}
-
-		rawMessage := json.RawMessage(resultBytes)
-		return &rawMessage, nil
+		return &result, nil
 	}
 }
 

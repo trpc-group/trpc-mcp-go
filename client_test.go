@@ -9,9 +9,11 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -355,5 +357,113 @@ func TestHTTPBeforeRequestError(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("Expected error from HTTPBeforeRequest, got nil")
+	}
+}
+
+func TestClientListToolsRawPreservesWireJSON(t *testing.T) {
+	const tool = `{"name":"sample","inputSchema":{"type":"object","properties":{"value":{"exclusiveMinimum":9007199254740993},"values":{"type":"array","items":false}}},"outputSchema":{"type":"object","properties":{"value":{"exclusiveMaximum":7}}}}`
+	cases := []struct {
+		name    string
+		postSSE bool
+		legacy  bool
+	}{
+		{name: "streamable JSON"},
+		{name: "streamable POST SSE", postSSE: true},
+		{name: "legacy HTTP and SSE", legacy: true},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			events := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.legacy && r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "text/event-stream")
+					flusher := w.(http.Flusher)
+					_, _ = fmt.Fprint(w, "event: endpoint\ndata: /message\n\n")
+					flusher.Flush()
+					for {
+						select {
+						case event := <-events:
+							_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", event)
+							flusher.Flush()
+						case <-r.Context().Done():
+							return
+						}
+					}
+				}
+				var call struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+					Params struct {
+						Cursor string `json:"cursor"`
+					} `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if len(call.ID) == 0 {
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				var result string
+				switch call.Method {
+				case MethodInitialize:
+					result = `{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}`
+				case MethodToolsList:
+					if call.Params.Cursor == "next" {
+						result = `{"tools":[]}`
+					} else {
+						result = `{"tools":[` + tool + `],"nextCursor":"next"}`
+					}
+				default:
+					http.Error(w, "unexpected method", http.StatusBadRequest)
+					return
+				}
+				response := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, call.ID, result)
+				switch {
+				case test.legacy:
+					w.WriteHeader(http.StatusAccepted)
+					select {
+					case events <- response:
+					case <-r.Context().Done():
+					}
+				case test.postSSE:
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", response)
+				default:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprint(w, response)
+				}
+			}))
+			defer server.Close()
+			newClient := NewClient
+			if test.legacy {
+				newClient = NewSSEClient
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client, err := newClient(server.URL+"/mcp", Implementation{Name: "test", Version: "1"},
+				WithClientGetSSEEnabled(false))
+			require.NoError(t, err)
+			defer func() { _ = client.Close() }()
+			_, err = client.Initialize(ctx, &InitializeRequest{})
+			require.NoError(t, err)
+
+			request := &ListToolsRequest{}
+			raw, err := client.ListToolsRaw(ctx, request)
+			require.NoError(t, err)
+			var page struct {
+				Tools      []json.RawMessage `json:"tools"`
+				NextCursor Cursor            `json:"nextCursor"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &page))
+			require.Len(t, page.Tools, 1)
+			require.Equal(t, tool, string(page.Tools[0]))
+			require.Equal(t, Cursor("next"), page.NextCursor)
+			request.Params.Cursor = page.NextCursor
+			raw, err = client.ListToolsRaw(ctx, request)
+			require.NoError(t, err)
+			require.JSONEq(t, `{"tools":[]}`, string(raw))
+		})
 	}
 }

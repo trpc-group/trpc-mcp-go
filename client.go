@@ -8,6 +8,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -461,9 +462,38 @@ func (c *Client) SendInitialized(ctx context.Context) error {
 
 // ListTools lists available tools.
 func (c *Client) ListTools(ctx context.Context, listToolsReq *ListToolsRequest) (*ListToolsResult, error) {
+	rawResp, err := c.listTools(ctx, listToolsReq)
+	if err != nil {
+		return nil, err
+	}
+	result, err := parseListToolsResultFromJSON(rawResp)
+	if err == nil && c.usesStatelessProtocol() {
+		filterToolHeaders(result)
+	}
+	return result, err
+}
+
+// ListToolsRaw returns the result object of one tools/list request as JSON.
+// It preserves the tool declarations and cursor before the client's schema and
+// parameter header handling. The Streamable HTTP and legacy HTTP+SSE transports
+// return the result as received from the server. The stdio transport still
+// decodes the result before returning it. Use ListTools for the processed catalog.
+func (c *Client) ListToolsRaw(ctx context.Context, req *ListToolsRequest) (json.RawMessage, error) {
+	response, err := c.listTools(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return *response, nil
+}
+
+func (c *Client) listTools(ctx context.Context, listToolsReq *ListToolsRequest) (*json.RawMessage, error) {
 	// Check if initialized.
 	if (c.tasksEnabled && !c.taskCallsOpen()) || (!c.tasksEnabled && !c.initialized) {
 		return nil, errors.ErrNotInitialized
+	}
+
+	if listToolsReq == nil {
+		return nil, fmt.Errorf("list tools request is required")
 	}
 
 	// Create request.
@@ -481,6 +511,9 @@ func (c *Client) ListTools(ctx context.Context, listToolsReq *ListToolsRequest) 
 	if err != nil {
 		return nil, fmt.Errorf("list tools request failed: %v", err)
 	}
+	if rawResp == nil {
+		return nil, ErrMissingResultField
+	}
 
 	// Check for error response
 	if isErrorResponse(rawResp) {
@@ -492,12 +525,7 @@ func (c *Client) ListTools(ctx context.Context, listToolsReq *ListToolsRequest) 
 			errResp.Error.Message, errResp.Error.Code)
 	}
 
-	// Parse response using specialized parser
-	result, err := parseListToolsResultFromJSON(rawResp)
-	if err == nil && c.usesStatelessProtocol() {
-		filterToolHeaders(result)
-	}
-	return result, err
+	return rawResp, nil
 }
 
 // CallTool calls a tool. In stateless mode it discovers the tool schema in the

@@ -366,7 +366,7 @@ func (t *streamableHTTPClientTransport) send(
 	}
 
 	// Parse the response as a JSON-RPC response
-	var jsonResp map[string]interface{}
+	var jsonResp map[string]json.RawMessage
 	if err := json.Unmarshal(respBytes, &jsonResp); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrResponseParsing, err)
 	}
@@ -378,20 +378,11 @@ func (t *streamableHTTPClientTransport) send(
 		return &rawMessage, nil
 	}
 
-	// Extract result part
-	resultData, ok := jsonResp["result"]
+	result, ok := jsonResp["result"]
 	if !ok {
 		return nil, ErrMissingResultField
 	}
-
-	// Serialize result to JSON
-	resultBytes, err := json.Marshal(resultData)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrResponseSerialization, err)
-	}
-
-	rawMessage := json.RawMessage(resultBytes)
-	return &rawMessage, nil
+	return &result, nil
 }
 
 // processEventData processes SSE event data and returns the processed message
@@ -415,10 +406,11 @@ func (t *streamableHTTPClientTransport) processEventData(
 	}
 
 	// First, check if it's a response to our request by looking at the ID
-	var jsonResp map[string]interface{}
+	var jsonResp map[string]json.RawMessage
 	if err := json.Unmarshal(rawMessage, &jsonResp); err == nil {
-		// Check if it has an ID that matches our request ID
-		if id, hasID := jsonResp["id"]; hasID && fmt.Sprintf("%v", id) == fmt.Sprintf("%v", reqID) {
+		var id interface{}
+		if encodedID, hasID := jsonResp["id"]; hasID &&
+			json.Unmarshal(encodedID, &id) == nil && fmt.Sprintf("%v", id) == fmt.Sprintf("%v", reqID) {
 			return t.handleResponseMessage(jsonResp, &rawMessage)
 		}
 	}
@@ -429,25 +421,17 @@ func (t *streamableHTTPClientTransport) processEventData(
 
 // handleResponseMessage processes a response message and returns the result
 func (t *streamableHTTPClientTransport) handleResponseMessage(
-	jsonResp map[string]interface{},
+	jsonResp map[string]json.RawMessage,
 	rawMessage *json.RawMessage,
 ) (*json.RawMessage, error) {
 	// Check if it's an error response
 	if _, hasError := jsonResp["error"]; hasError {
-		t.logger.Infof("Received error response for ID: %v", jsonResp["id"])
+		t.logger.Infof("Received error response for ID: %s", jsonResp["id"])
 		return rawMessage, nil
 	}
 
-	// Extract result from the response
 	if result, hasResult := jsonResp["result"]; hasResult {
-		// Serialize just the result part
-		resultBytes, err := json.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %v", err)
-		}
-
-		resultRaw := json.RawMessage(resultBytes)
-		return &resultRaw, nil
+		return &result, nil
 	}
 
 	return nil, nil
