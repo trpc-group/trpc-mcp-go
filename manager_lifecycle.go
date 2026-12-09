@@ -34,7 +34,7 @@ type lifecycleManager struct {
 	// Supported protocol versions
 	supportedVersions []string
 
-	// Supported capabilities
+	// Capabilities configured before serving. Each initialize builds its own response.
 	capabilities map[string]interface{}
 
 	// Initialization status (per session)
@@ -128,8 +128,8 @@ func (m *lifecycleManager) withInstructions(instructions string) *lifecycleManag
 	return m
 }
 
-// updateCapabilities updates the server capability information
-func (m *lifecycleManager) updateCapabilities() {
+// capabilitiesForInitialize builds the advertised capabilities for this request.
+func (m *lifecycleManager) capabilitiesForInitialize() ServerCapabilities {
 	// Use map as an intermediate variable
 	capMap := map[string]interface{}{}
 
@@ -157,8 +157,7 @@ func (m *lifecycleManager) updateCapabilities() {
 		capMap["experimental"] = exp
 	}
 
-	// Update capabilities
-	m.capabilities = capMap
+	return convertToServerCapabilities(capMap)
 }
 
 // handleInitialize handles initialize requests
@@ -172,9 +171,7 @@ func (m *lifecycleManager) handleInitialize(ctx context.Context, req *JSONRPCReq
 	supportedVersion := m.selectSupportedVersion(protocolVersion)
 	m.logProtocolVersion(protocolVersion, supportedVersion)
 	m.saveSessionState(session, supportedVersion)
-	m.updateCapabilities()
-	response := m.buildInitializeResponse(supportedVersion)
-	return response, nil
+	return m.buildInitializeResponse(supportedVersion), nil
 }
 
 // checkInitializeParams validates the request parameters for initialization
@@ -230,7 +227,7 @@ func (m *lifecycleManager) buildInitializeResponse(protocolVersion string) Initi
 			Name:    m.serverInfo.Name,
 			Version: m.serverInfo.Version,
 		},
-		Capabilities: convertToServerCapabilities(m.capabilities),
+		Capabilities: m.capabilitiesForInitialize(),
 		Instructions: m.instructions,
 	}
 }
