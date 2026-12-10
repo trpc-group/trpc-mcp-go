@@ -12,6 +12,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"trpc.group/trpc-go/trpc-mcp-go/internal/errors"
+	"trpc.group/trpc-go/trpc-mcp-go/internal/session"
 )
 
 func TestNewLifecycleManager(t *testing.T) {
@@ -252,15 +255,38 @@ func TestStatefulCrossNodeInitialization(t *testing.T) {
 	server := NewServer("Stateful-Server", "1.0.0") // Default is stateful.
 
 	// Create session that has NOT been through initialize.
-	session := newSession()
+	active := session.NewSession()
 
 	// Create initialized notification.
 	initNotification := NewInitializedNotification()
 
 	// This should fail because session was not initialized.
 	ctx := context.Background()
-	err := server.mcpHandler.handleNotification(ctx, initNotification, session)
-	assert.Error(t, err, "notifications/initialized should fail for uninitialized session in stateful mode")
+	err := server.mcpHandler.handleNotification(ctx, initNotification, active)
+	require.ErrorIs(t, err, errors.ErrSessionNotInitialized)
+
+	request := NewInitializeRequest(ProtocolVersion_2025_03_26, Implementation{
+		Name: "test", Version: "1",
+	}, ClientCapabilities{})
+	_, err = server.mcpHandler.handleRequest(ctx, request, active)
+	require.NoError(t, err)
+	notifications := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			notifications <- server.mcpHandler.handleNotification(ctx, initNotification, active)
+		}()
+	}
+	first, second := <-notifications, <-notifications
+	if first == nil {
+		first, second = second, first
+	}
+	require.ErrorIs(t, first, errors.ErrSessionAlreadyInitialized)
+	require.NoError(t, second)
+
+	replacement := session.NewSession()
+	replacement.ID = active.ID
+	err = server.mcpHandler.handleNotification(ctx, initNotification, replacement)
+	require.ErrorIs(t, err, errors.ErrSessionNotInitialized)
 }
 
 // TestStatelessModeSkipsLifecycleManager tests that stateless mode skips lifecycle manager.

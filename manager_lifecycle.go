@@ -8,7 +8,7 @@ package mcp
 
 import (
 	"context"
-	"sync"
+	"sync/atomic"
 
 	"trpc.group/trpc-go/trpc-mcp-go/internal/errors"
 )
@@ -16,6 +16,8 @@ import (
 // defaultServerInstructions is returned by initialize when WithInstructions is not set.
 // This is the only definition of that default text.
 const defaultServerInstructions = "MCP server is ready"
+
+const sessionInitializedKey = "mcp.initialized"
 
 // lifecycleManager is responsible for managing the MCP protocol lifecycle
 type lifecycleManager struct {
@@ -34,11 +36,8 @@ type lifecycleManager struct {
 	// Supported protocol versions
 	supportedVersions []string
 
-	// Supported capabilities
+	// Capabilities configured before serving. Each initialize builds its own response.
 	capabilities map[string]interface{}
-
-	// Initialization status (per session)
-	sessionStates map[string]bool
 
 	// Tool manager reference
 	toolManager *toolManager
@@ -51,9 +50,6 @@ type lifecycleManager struct {
 
 	// Whether in stateless mode.
 	isStateless bool
-
-	// Mutex for concurrent access
-	mu sync.RWMutex
 }
 
 // newLifecycleManager creates a lifecycle manager
@@ -69,7 +65,6 @@ func newLifecycleManager(serverInfo Implementation) *lifecycleManager {
 				"listChanged": true,
 			},
 		},
-		sessionStates: make(map[string]bool),
 	}
 }
 
@@ -128,8 +123,8 @@ func (m *lifecycleManager) withInstructions(instructions string) *lifecycleManag
 	return m
 }
 
-// updateCapabilities updates the server capability information
-func (m *lifecycleManager) updateCapabilities() {
+// capabilitiesForInitialize builds the advertised capabilities for this request.
+func (m *lifecycleManager) capabilitiesForInitialize() ServerCapabilities {
 	// Use map as an intermediate variable
 	capMap := map[string]interface{}{}
 
@@ -157,8 +152,7 @@ func (m *lifecycleManager) updateCapabilities() {
 		capMap["experimental"] = exp
 	}
 
-	// Update capabilities
-	m.capabilities = capMap
+	return convertToServerCapabilities(capMap)
 }
 
 // handleInitialize handles initialize requests
@@ -171,10 +165,11 @@ func (m *lifecycleManager) handleInitialize(ctx context.Context, req *JSONRPCReq
 	protocolVersion := paramsMap["protocolVersion"].(string)
 	supportedVersion := m.selectSupportedVersion(protocolVersion)
 	m.logProtocolVersion(protocolVersion, supportedVersion)
-	m.saveSessionState(session, supportedVersion)
-	m.updateCapabilities()
-	response := m.buildInitializeResponse(supportedVersion)
-	return response, nil
+	if session != nil {
+		session.SetData("protocolVersion", supportedVersion)
+		session.SetData(sessionInitializedKey, new(atomic.Bool))
+	}
+	return m.buildInitializeResponse(supportedVersion), nil
 }
 
 // checkInitializeParams validates the request parameters for initialization
@@ -211,17 +206,6 @@ func (m *lifecycleManager) logProtocolVersion(requested, selected string) {
 	}
 }
 
-// saveSessionState marks session initialization and saves protocol version
-func (m *lifecycleManager) saveSessionState(session Session, protocolVersion string) {
-	if session != nil {
-		m.mu.Lock()
-		m.sessionStates[session.GetID()] = false // Initialization started but not completed
-		m.mu.Unlock()
-		// Save protocol version to session data
-		session.SetData("protocolVersion", protocolVersion)
-	}
-}
-
 // buildInitializeResponse creates the initialization response
 func (m *lifecycleManager) buildInitializeResponse(protocolVersion string) InitializeResult {
 	return InitializeResult{
@@ -230,7 +214,7 @@ func (m *lifecycleManager) buildInitializeResponse(protocolVersion string) Initi
 			Name:    m.serverInfo.Name,
 			Version: m.serverInfo.Version,
 		},
-		Capabilities: convertToServerCapabilities(m.capabilities),
+		Capabilities: m.capabilitiesForInitialize(),
 		Instructions: m.instructions,
 	}
 }
@@ -302,31 +286,14 @@ func (m *lifecycleManager) handleInitialized(ctx context.Context, notification *
 		// Or handle as a global initialized event if applicable
 		return nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, exists := m.sessionStates[session.GetID()]; !exists {
-		// This case should ideally not happen if handleInitialize was called first for the session
-		return errors.ErrSessionNotInitialized // Session not found in states, wasn't being initialized
+	data, _ := session.GetData(sessionInitializedKey)
+	initialized, ok := data.(*atomic.Bool)
+	if !ok {
+		return errors.ErrSessionNotInitialized
 	}
-	if m.sessionStates[session.GetID()] {
+	if !initialized.CompareAndSwap(false, true) {
 		return errors.ErrSessionAlreadyInitialized
 	}
-	m.sessionStates[session.GetID()] = true
 	m.logger.Infof("Session %s initialized.", session.GetID())
 	return nil
-}
-
-// isInitialized checks if a session is initialized
-func (m *lifecycleManager) isInitialized(sessionID string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.sessionStates[sessionID]
-}
-
-// OnSessionTerminated handles session termination events
-func (m *lifecycleManager) onSessionTerminated(sessionID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.sessionStates, sessionID)
-	m.logger.Infof("Session %s terminated, removed initialization state.", sessionID)
 }

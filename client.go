@@ -8,6 +8,8 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -116,10 +118,9 @@ type Client struct {
 	transport        httpTransport          // transport layer.
 	clientInfo       Implementation         // Client information.
 	protocolVersion  string                 // Protocol version.
-	initialized      bool                   // Whether the client is initialized.
 	requestID        atomic.Int64           // Atomic counter for request IDs.
 	capabilities     map[string]interface{} // Capabilities.
-	state            State                  // State.
+	state            atomic.Value           // State.
 	transportOptions []transportOption
 
 	// transport configuration.
@@ -163,10 +164,11 @@ func NewClient(serverURL string, clientInfo Implementation, options ...ClientOpt
 		clientInfo:       clientInfo,
 		protocolVersion:  ProtocolVersion_2025_03_26, // Default compatible version.
 		capabilities:     make(map[string]interface{}),
-		state:            StateDisconnected,
 		transportOptions: []transportOption{},
 		transportConfig:  newDefaultTransportConfig(),
 	}
+
+	client.setState(StateDisconnected)
 
 	// set server URL.
 	client.transportConfig.serverURL = parsedURL
@@ -369,24 +371,50 @@ func (c *Client) applyHTTPBeforeRequest(ctx context.Context, req *http.Request) 
 
 // GetState returns the current client state.
 func (c *Client) GetState() State {
-	return c.state
+	if state := c.state.Load(); state != nil {
+		return state.(State)
+	}
+	return StateDisconnected
 }
 
 // setState sets the client state.
 func (c *Client) setState(state State) {
-	c.state = state
+	c.state.Store(state)
 }
 
 // Initialize initializes the client connection.
-func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (*InitializeResult, error) {
+func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (_ *InitializeResult, err error) {
 	// Check if already initialized.
-	if c.initialized {
+	if c.GetState() == StateInitialized {
 		return nil, errors.ErrAlreadyInitialized
 	}
 
-	if c.usesStatelessProtocol() {
-		return c.discover(ctx, initReq)
+	streamable, _ := c.transport.(*streamableHTTPClientTransport)
+	if streamable != nil {
+		if err := streamable.start(ctx); err != nil {
+			return nil, err
+		}
 	}
+	if c.usesStatelessProtocol() {
+		result, err := c.discover(ctx, initReq)
+		if err != nil {
+			return nil, err
+		}
+		c.setState(StateInitialized)
+		c.openTaskCalls()
+		return result, nil
+	}
+
+	defer func() {
+		if err == nil || streamable == nil {
+			return
+		}
+		if id := streamable.detachSession(); id != "" {
+			if cleanupErr := streamable.cleanupInitializationSession(ctx, id); cleanupErr != nil {
+				err = stderrors.Join(err, cleanupErr)
+			}
+		}
+	}()
 
 	// Create request.
 	requestID := c.requestID.Add(1)
@@ -401,7 +429,7 @@ func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (*I
 	}
 
 	// Send request and wait for response
-	rawResp, err := c.transport.sendRequest(ctx, req)
+	response, err := c.transport.sendRequest(ctx, req)
 	if err != nil {
 		c.setState(StateDisconnected)
 		return nil, fmt.Errorf("initialization request failed: %w", err)
@@ -410,20 +438,13 @@ func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (*I
 	// Connection is established successfully at this point
 	c.setState(StateConnected)
 
-	// Check for error response
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			c.setState(StateDisconnected)
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
+	if err := response.responseError("initialization"); err != nil {
 		c.setState(StateDisconnected)
-		return nil, fmt.Errorf("initialization error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+		return nil, err
 	}
 
 	// Parse the response using our specialized parser
-	initResult, err := parseInitializeResultFromJSON(rawResp)
+	initResult, err := parseInitializeResultFromJSON(&response.Result)
 	if err != nil {
 		c.setState(StateDisconnected)
 		return nil, fmt.Errorf("failed to parse initialization response: %w", err)
@@ -432,19 +453,13 @@ func (c *Client) Initialize(ctx context.Context, initReq *InitializeRequest) (*I
 	// Send initialized notification.
 	if err := c.SendInitialized(ctx); err != nil {
 		c.setState(StateDisconnected)
-		return nil, fmt.Errorf("failed to send initialized notification: %v", err)
+		return nil, fmt.Errorf("failed to send initialized notification: %w", err)
 	}
 
-	// Update state and initialized flag
-	c.initialized = true
 	c.setState(StateInitialized)
 	c.openTaskCalls()
-
-	// Try to establish GET SSE connection if transport supports it
-	if t, ok := c.transport.(*streamableHTTPClientTransport); ok {
-		// Start GET SSE connection asynchronously to avoid blocking.
-		// Pass the context so GET SSE can inherit context values.
-		go t.establishGetSSEConnection(ctx)
+	if streamable != nil {
+		streamable.establishGetSSEConnection(ctx)
 	}
 
 	return initResult, nil
@@ -461,9 +476,37 @@ func (c *Client) SendInitialized(ctx context.Context) error {
 
 // ListTools lists available tools.
 func (c *Client) ListTools(ctx context.Context, listToolsReq *ListToolsRequest) (*ListToolsResult, error) {
+	rawResp, err := c.listTools(ctx, listToolsReq)
+	if err != nil {
+		return nil, err
+	}
+	result, err := parseListToolsResultFromJSON(rawResp)
+	if err == nil && c.usesStatelessProtocol() {
+		filterToolHeaders(result)
+	}
+	return result, err
+}
+
+// ListToolsRaw returns the result object of one tools/list request as JSON.
+// It preserves the tool declarations and cursor before the client's schema and
+// parameter header handling. The Streamable HTTP and legacy HTTP+SSE transports
+// return the result as received from the server. Use ListTools for the processed catalog.
+func (c *Client) ListToolsRaw(ctx context.Context, req *ListToolsRequest) (json.RawMessage, error) {
+	response, err := c.listTools(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return *response, nil
+}
+
+func (c *Client) listTools(ctx context.Context, listToolsReq *ListToolsRequest) (*json.RawMessage, error) {
 	// Check if initialized.
-	if (c.tasksEnabled && !c.taskCallsOpen()) || (!c.tasksEnabled && !c.initialized) {
+	if (c.tasksEnabled && !c.taskCallsOpen()) || (!c.tasksEnabled && c.GetState() != StateInitialized) {
 		return nil, errors.ErrNotInitialized
+	}
+
+	if listToolsReq == nil {
+		return nil, fmt.Errorf("list tools request is required")
 	}
 
 	// Create request.
@@ -477,27 +520,16 @@ func (c *Client) ListTools(ctx context.Context, listToolsReq *ListToolsRequest) 
 		Params: listToolsReq.Params,
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, req)
+	response, err := c.transport.sendRequest(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("list tools request failed: %v", err)
+		return nil, fmt.Errorf("list tools request failed: %w", err)
 	}
 
-	// Check for error response
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("list tools error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("list tools"); err != nil {
+		return nil, err
 	}
 
-	// Parse response using specialized parser
-	result, err := parseListToolsResultFromJSON(rawResp)
-	if err == nil && c.usesStatelessProtocol() {
-		filterToolHeaders(result)
-	}
-	return result, err
+	return &response.Result, nil
 }
 
 // CallTool calls a tool. In stateless mode it discovers the tool schema in the
@@ -511,7 +543,7 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 		}
 		defer finish()
 		ctx = taskCtx
-	} else if !c.initialized {
+	} else if c.GetState() != StateInitialized {
 		return nil, errors.ErrNotInitialized
 	}
 
@@ -545,22 +577,16 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 		Params: callToolParams(callToolReq, c.sendEmptyToolArguments),
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, req)
+	response, err := c.transport.sendRequest(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("tool call request failed: %w", err)
 	}
 
-	// Check for error response
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("tool call error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("tool call"); err != nil {
+		return nil, err
 	}
 
-	return parseCallToolResult(rawResp)
+	return parseCallToolResult(&response.Result)
 }
 
 // Close closes the client connection and cleans up resources.
@@ -571,7 +597,6 @@ func (c *Client) Close() error {
 	if c.transport != nil {
 		err := c.transport.close()
 		c.setState(StateDisconnected)
-		c.initialized = false
 		return err
 	}
 	return nil
@@ -611,7 +636,7 @@ func (c *Client) UnregisterNotificationHandler(method string) {
 // ListPrompts lists available prompts.
 func (c *Client) ListPrompts(ctx context.Context, listPromptsReq *ListPromptsRequest) (*ListPromptsResult, error) {
 	// Check if initialized.
-	if !c.initialized {
+	if c.GetState() != StateInitialized {
 		return nil, errors.ErrNotInitialized
 	}
 
@@ -626,29 +651,23 @@ func (c *Client) ListPrompts(ctx context.Context, listPromptsReq *ListPromptsReq
 		Params: listPromptsReq.Params,
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, req)
+	response, err := c.transport.sendRequest(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("list prompts request failed: %w", err)
 	}
 
-	// Check for error response
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("list prompts error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("list prompts"); err != nil {
+		return nil, err
 	}
 
 	// Parse response using specialized parser
-	return parseListPromptsResultFromJSON(rawResp)
+	return parseListPromptsResultFromJSON(&response.Result)
 }
 
 // GetPrompt gets a specific prompt.
 func (c *Client) GetPrompt(ctx context.Context, getPromptReq *GetPromptRequest) (*GetPromptResult, error) {
 	// Check if initialized.
-	if !c.initialized {
+	if c.GetState() != StateInitialized {
 		return nil, errors.ErrNotInitialized
 	}
 
@@ -663,29 +682,23 @@ func (c *Client) GetPrompt(ctx context.Context, getPromptReq *GetPromptRequest) 
 		Params: getPromptReq.Params,
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, req)
+	response, err := c.transport.sendRequest(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("get prompt request failed: %v", err)
+		return nil, fmt.Errorf("get prompt request failed: %w", err)
 	}
 
-	// Check for error response
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("get prompt error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("get prompt"); err != nil {
+		return nil, err
 	}
 
 	// Parse response using specialized parser
-	return parseGetPromptResultFromJSON(rawResp)
+	return parseGetPromptResultFromJSON(&response.Result)
 }
 
 // ListResources lists available resources.
 func (c *Client) ListResources(ctx context.Context, listResourcesReq *ListResourcesRequest) (*ListResourcesResult, error) {
 	// Check if initialized.
-	if !c.initialized {
+	if c.GetState() != StateInitialized {
 		return nil, fmt.Errorf("%w", errors.ErrNotInitialized)
 	}
 
@@ -700,29 +713,23 @@ func (c *Client) ListResources(ctx context.Context, listResourcesReq *ListResour
 		Params: listResourcesReq.Params,
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, req)
+	response, err := c.transport.sendRequest(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("list resources request failed: %v", err)
+		return nil, fmt.Errorf("list resources request failed: %w", err)
 	}
 
-	// Check for error response
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("list resources error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("list resources"); err != nil {
+		return nil, err
 	}
 
 	// Parse response using specialized parser
-	return parseListResourcesResultFromJSON(rawResp)
+	return parseListResourcesResultFromJSON(&response.Result)
 }
 
 // ReadResource reads a specific resource.
 func (c *Client) ReadResource(ctx context.Context, readResourceReq *ReadResourceRequest) (*ReadResourceResult, error) {
 	// Check if initialized.
-	if !c.initialized {
+	if c.GetState() != StateInitialized {
 		return nil, fmt.Errorf("%w", errors.ErrNotInitialized)
 	}
 
@@ -737,23 +744,17 @@ func (c *Client) ReadResource(ctx context.Context, readResourceReq *ReadResource
 		Params: readResourceReq.Params,
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, req)
+	response, err := c.transport.sendRequest(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("read resource request failed: %v", err)
+		return nil, fmt.Errorf("read resource request failed: %w", err)
 	}
 
-	// Check for error response
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("read resource error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("read resource"); err != nil {
+		return nil, err
 	}
 
 	// Parse response using specialized parser
-	return parseReadResourceResultFromJSON(rawResp)
+	return parseReadResourceResultFromJSON(&response.Result)
 }
 
 // SetRootsProvider sets the provider for responding to server's roots/list requests.

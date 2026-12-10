@@ -262,22 +262,39 @@ func formatJSONRPCMessage(msg interface{}) string {
 	}
 }
 
-// isErrorResponse checks if a response indicates error
-func isErrorResponse(resp *json.RawMessage) bool {
-	// Check if the raw message contains an "error" field
-	var message map[string]interface{}
-	if err := json.Unmarshal(*resp, &message); err != nil {
-		return false
-	}
-	_, hasError := message["error"]
-	return hasError
+// rpcResponse keeps the JSON-RPC envelope separate from the result payload.
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
 }
 
-// parseRawMessageToError parses a raw message into a JSONRPCError
-func parseRawMessageToError(raw *json.RawMessage) (*JSONRPCError, error) {
-	var errResp JSONRPCError
-	if err := json.Unmarshal(*raw, &errResp); err != nil {
-		return nil, fmt.Errorf("failed to parse JSON-RPC error: %w", err)
+func (r *rpcResponse) checkResult() error {
+	if len(r.Result) == 0 && len(r.Error) == 0 {
+		return ErrMissingResultField
 	}
-	return &errResp, nil
+	return nil
+}
+
+func (r *rpcResponse) responseError(operation string) error {
+	if len(r.Error) == 0 {
+		return nil
+	}
+	var rpcErr struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(r.Error, &rpcErr); err != nil {
+		return fmt.Errorf("failed to parse error response: %w", err)
+	}
+	return fmt.Errorf("%s error: %s (code: %d)", operation, rpcErr.Message, rpcErr.Code)
+}
+
+func responseID(id json.RawMessage) string {
+	var text string
+	if len(id) > 0 && id[0] == '"' && json.Unmarshal(id, &text) == nil {
+		return text
+	}
+	return string(id)
 }

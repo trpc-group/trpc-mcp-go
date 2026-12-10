@@ -8,6 +8,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -54,14 +55,16 @@ func TestStatelessHTTPResponseErrorValidation(t *testing.T) {
 		{"malformed-json", 403, `{"jsonrpc":"2.0","error":`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, err := statelessHTTPResponse([]byte(tc.body), 1, tc.status)
+			response, err := statelessHTTPResponse([]byte(tc.body), 1, tc.status)
 			if !tc.valid {
 				require.Error(t, err)
-				require.Nil(t, raw)
+				require.Nil(t, response)
 				return
 			}
 			require.NoError(t, err)
-			require.JSONEq(t, tc.body, string(*raw))
+			raw, err := json.Marshal(response)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.body, string(raw))
 		})
 	}
 }
@@ -105,7 +108,7 @@ func TestStatelessStrictResponsesRejectUnknownID(t *testing.T) {
 	for _, idField := range []string{"", `"id":null,`} {
 		t.Run(idField, func(t *testing.T) {
 			body := []byte(fmt.Sprintf(`{"jsonrpc":"2.0",%s"error":{"code":-32000,"message":"rejected"}}`, idField))
-			_, err := statelessResponse(body, 1)
+			_, err := statelessHTTPResponse(body, 1, http.StatusOK)
 			require.Error(t, err)
 
 			client := statelessTestClient(t, func(w http.ResponseWriter, r *http.Request) {

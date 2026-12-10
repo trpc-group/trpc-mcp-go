@@ -318,28 +318,19 @@ func (c *Client) taskAction(ctx context.Context, method, id string, params map[s
 	return nil
 }
 func (c *Client) taskRequest(ctx context.Context, method string, params map[string]interface{}) (*json.RawMessage, error) {
-	raw, err := c.transport.sendRequest(ctx, newJSONRPCRequest(c.requestID.Add(1), method, params))
+	response, err := c.transport.sendRequest(ctx, newJSONRPCRequest(c.requestID.Add(1), method, params))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, err
 	}
-	if raw == nil {
-		return nil, errors.New("empty task response")
+	if len(response.Error) != 0 {
+		var rpcErr TaskRPCError
+		if err := json.Unmarshal(response.Error, &rpcErr); err != nil {
+			return nil, err
+		}
+		return nil, &rpcErr
 	}
-	// Transports unwrap successful results, but retain JSON-RPC error envelopes.
-	// A failed DetailedTask also contains "error"; it must reach pollToolTask so
-	// its identity and status are validated rather than mistaken for an envelope.
-	var envelope struct {
-		JSONRPC string        `json:"jsonrpc"`
-		Error   *TaskRPCError `json:"error"`
-	}
-	if err := json.Unmarshal(*raw, &envelope); err != nil {
-		return nil, err
-	}
-	if envelope.JSONRPC == "2.0" && envelope.Error != nil {
-		return nil, envelope.Error
-	}
-	return raw, nil
+	return &response.Result, nil
 }

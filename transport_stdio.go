@@ -55,7 +55,7 @@ type stdioClientTransport struct {
 	requestID atomic.Int64
 
 	requestMutex    sync.Mutex
-	pendingRequests map[int64]chan *json.RawMessage
+	pendingRequests map[int64]chan *rpcResponse
 	pendingMutex    sync.RWMutex
 	retryConfig     *retry.Config // Retry configuration for requests
 
@@ -84,7 +84,7 @@ func newStdioClientTransport(serverParams StdioServerParameters, options ...stdi
 	transport := &stdioClientTransport{
 		serverParams:         serverParams,
 		timeout:              30 * time.Second, // Default timeout.
-		pendingRequests:      make(map[int64]chan *json.RawMessage),
+		pendingRequests:      make(map[int64]chan *rpcResponse),
 		notificationHandlers: make(map[string]NotificationHandler),
 		ctx:                  ctx,
 		cancel:               cancel,
@@ -197,7 +197,7 @@ func (t *stdioClientTransport) setRetryConfig(config *retry.Config) {
 }
 
 // sendRequest sends a request and waits for a response with retry support.
-func (t *stdioClientTransport) sendRequest(ctx context.Context, req *JSONRPCRequest) (*json.RawMessage, error) {
+func (t *stdioClientTransport) sendRequest(ctx context.Context, req *JSONRPCRequest) (*rpcResponse, error) {
 	if t.closed.Load() {
 		return nil, fmt.Errorf("transport is closed")
 	}
@@ -215,7 +215,7 @@ func (t *stdioClientTransport) sendRequest(ctx context.Context, req *JSONRPCRequ
 	}
 
 	// Create response channel.
-	respChan := make(chan *json.RawMessage, 1)
+	respChan := make(chan *rpcResponse, 1)
 	reqID := req.ID.(int64)
 
 	// Register pending request.
@@ -228,7 +228,6 @@ func (t *stdioClientTransport) sendRequest(ctx context.Context, req *JSONRPCRequ
 		t.pendingMutex.Lock()
 		delete(t.pendingRequests, reqID)
 		t.pendingMutex.Unlock()
-		close(respChan)
 	}()
 
 	// Send request.
@@ -242,7 +241,10 @@ func (t *stdioClientTransport) sendRequest(ctx context.Context, req *JSONRPCRequ
 
 	// Wait for response or timeout.
 	select {
-	case resp := <-respChan:
+	case resp, ok := <-respChan:
+		if !ok {
+			return nil, fmt.Errorf("transport closed")
+		}
 		return resp, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -329,122 +331,54 @@ func (t *stdioClientTransport) readLoop() {
 			continue
 		}
 
-		// Parse message type.
-		msgType, err := parseJSONRPCMessageType(rawMessage)
-		if err != nil {
-			t.logger.Errorf("Error parsing message type: %v", err)
+		var message struct {
+			rpcResponse
+			Method json.RawMessage `json:"method"`
+		}
+		if err := json.Unmarshal(rawMessage, &message); err != nil || message.JSONRPC != JSONRPCVersion {
+			t.logger.Errorf("Invalid JSON-RPC message: %v", err)
 			continue
 		}
-
-		switch msgType {
-		case JSONRPCMessageTypeResponse:
-			t.handleResponse(rawMessage)
-		case JSONRPCMessageTypeError:
-			t.handleErrorResponse(rawMessage)
-		case JSONRPCMessageTypeNotification:
+		switch {
+		case len(message.ID) == 0 && len(message.Method) > 0:
 			t.handleNotification(rawMessage)
-		case JSONRPCMessageTypeRequest:
+		case len(message.ID) > 0 && (len(message.Error) > 0 || len(message.Result) > 0):
+			t.handleResponse(&message.rpcResponse)
+		case len(message.ID) > 0:
 			t.handleIncomingRequest(rawMessage)
 		default:
-			t.logger.Warnf("Unexpected message type: %s", msgType)
+			t.logger.Warnf("Unexpected JSON-RPC message")
 		}
 	}
 }
 
-// handleResponse handles JSON-RPC responses.
-func (t *stdioClientTransport) handleResponse(rawMessage json.RawMessage) {
-	var response JSONRPCResponse
-	if err := json.Unmarshal(rawMessage, &response); err != nil {
-		t.logger.Errorf("Error unmarshaling response: %v", err)
-		return
-	}
-
-	// Find pending request.
+// handleResponse delivers a JSON-RPC result or error to the pending request.
+func (t *stdioClientTransport) handleResponse(response *rpcResponse) {
 	var reqID int64
-	switch id := response.ID.(type) {
-	case int64:
-		reqID = id
-	case float64:
-		reqID = int64(id)
-	case int:
-		reqID = int64(id)
-	default:
-		t.logger.Errorf("Invalid response ID type: %T", response.ID)
+	if err := json.Unmarshal(response.ID, &reqID); err != nil {
+		t.logger.Errorf("Invalid response ID: %v", err)
 		return
 	}
-
+	// Hold the read lock through delivery so close cannot close the channel.
+	if string(response.Result) == "null" {
+		response.Result = json.RawMessage("{}")
+	}
+	delivered := false
 	t.pendingMutex.RLock()
 	respChan, exists := t.pendingRequests[reqID]
+	if exists {
+		select {
+		case respChan <- response:
+			delivered = true
+		default:
+		}
+	}
 	t.pendingMutex.RUnlock()
 
 	if !exists {
 		t.logger.Warnf("No pending request for ID: %d", reqID)
-		return
-	}
-
-	// Extract result.
-	if response.Result != nil {
-		resultBytes, err := json.Marshal(response.Result)
-		if err != nil {
-			t.logger.Errorf("Error marshaling result: %v", err)
-			return
-		}
-		resultMessage := json.RawMessage(resultBytes)
-
-		select {
-		case respChan <- &resultMessage:
-		default:
-			t.logger.Warnf("Response channel full for request ID: %d", reqID)
-		}
-	} else {
-		// Empty result.
-		emptyResult := json.RawMessage("{}")
-		select {
-		case respChan <- &emptyResult:
-		default:
-			t.logger.Warnf("Response channel full for request ID: %d", reqID)
-		}
-	}
-}
-
-// handleErrorResponse handles JSON-RPC error responses.
-func (t *stdioClientTransport) handleErrorResponse(rawMessage json.RawMessage) {
-	// For error responses, we send the raw error message.
-	// This allows the client to handle errors appropriately.
-	var errorResp JSONRPCError
-	if err := json.Unmarshal(rawMessage, &errorResp); err != nil {
-		t.logger.Errorf("Error unmarshaling error response: %v", err)
-		return
-	}
-
-	// Find pending request.
-	var reqID int64
-	switch id := errorResp.ID.(type) {
-	case int64:
-		reqID = id
-	case float64:
-		reqID = int64(id)
-	case int:
-		reqID = int64(id)
-	default:
-		t.logger.Errorf("Invalid error response ID type: %T", errorResp.ID)
-		return
-	}
-
-	t.pendingMutex.RLock()
-	respChan, exists := t.pendingRequests[reqID]
-	t.pendingMutex.RUnlock()
-
-	if !exists {
-		t.logger.Warnf("No pending request for error ID: %d", reqID)
-		return
-	}
-
-	// Send raw error message.
-	select {
-	case respChan <- &rawMessage:
-	default:
-		t.logger.Warnf("Response channel full for error ID: %d", reqID)
+	} else if !delivered {
+		t.logger.Warnf("Response channel full for request ID: %d", reqID)
 	}
 }
 
@@ -684,11 +618,6 @@ func (t *stdioClientTransport) close() error {
 // getSessionID returns the session ID (stdio doesn't use sessions typically).
 func (t *stdioClientTransport) getSessionID() string {
 	return t.sessionID
-}
-
-// setSessionID sets the session ID.
-func (t *stdioClientTransport) setSessionID(sessionID string) {
-	t.sessionID = sessionID
 }
 
 // terminateSession terminates the session (for stdio this closes the transport).

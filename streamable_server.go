@@ -717,12 +717,6 @@ func (h *httpServerHandler) sendNotificationResponse(w http.ResponseWriter, sess
 	w.WriteHeader(http.StatusAccepted)
 }
 
-// sessionEventNotifier defines the interface for receiving session event notifications
-type sessionEventNotifier interface {
-	// Called when session terminates
-	onSessionTerminated(sessionID string)
-}
-
 // sendNotification sends notification to GET SSE connection
 func (h *httpServerHandler) sendNotification(sessionID string, notification *JSONRPCNotification) error {
 	// Directly send notification through GET SSE, without distinguishing notification type

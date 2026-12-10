@@ -7,7 +7,6 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -28,17 +27,15 @@ import (
 // sseClientTransport implements SSE-based MCP transport following the 2024-11-05 spec.
 // This transport allows compatibility with MCP servers that implement the older SSE protocol.
 type sseClientTransport struct {
-	baseURL        *url.URL                         // Server URL for SSE connection.
-	endpoint       *url.URL                         // Message endpoint URL (provided by the server).
-	httpClient     *http.Client                     // HTTP client.
-	httpReqHandler HTTPReqHandler                   // HTTP request handler.
-	httpHeaders    http.Header                      // Custom HTTP headers to be added to all requests.
-	responses      map[string]chan *json.RawMessage // Map of response channels for pending requests.
-	responsesMu    sync.RWMutex                     // Mutex for responses map.
+	baseURL        *url.URL                     // Server URL for SSE connection.
+	endpoint       *url.URL                     // Message endpoint URL (provided by the server).
+	httpClient     *http.Client                 // HTTP client.
+	httpReqHandler HTTPReqHandler               // HTTP request handler.
+	httpHeaders    http.Header                  // Custom HTTP headers to be added to all requests.
+	responses      map[string]chan *rpcResponse // Map of response channels for pending requests.
+	responsesMu    sync.RWMutex                 // Mutex for responses map.
 
 	sseConn struct {
-		active    bool               // Flag indicating if connection is active.
-		ctx       context.Context    // Context for the SSE connection.
 		cancel    context.CancelFunc // Function to cancel the SSE connection.
 		bodyClose func() error       // Function to close the response body.
 		mutex     sync.Mutex         // Mutex for synchronizing connection operations.
@@ -51,7 +48,8 @@ type sseClientTransport struct {
 	closed       atomic.Bool   // Flag indicating if transport is closed.
 	retryConfig  *retry.Config // Retry configuration for requests.
 	endpointChan chan struct{} // Channel to signal when endpoint is received.
-	logger       Logger        // Logger for this client transport.
+	endpointOnce sync.Once
+	logger       Logger // Logger for this client transport.
 
 	// Fields for HTTP request handler configuration
 	serviceName           string                 // Service name for custom HTTP request handlers.
@@ -85,7 +83,7 @@ func NewSSEClient(serverURL string, clientInfo Implementation, options ...Client
 				baseURL:               parsedURL,
 				httpClient:            config.httpClient,
 				httpHeaders:           config.httpHeaders,
-				responses:             make(map[string]chan *json.RawMessage),
+				responses:             make(map[string]chan *rpcResponse),
 				endpointChan:          make(chan struct{}),
 				logger:                config.logger,
 				serviceName:           config.serviceName,
@@ -130,7 +128,7 @@ func WithCustomTransport(transportSetter func(*Client)) ClientOption {
 }
 
 // Start establishes the SSE connection to the server and waits for the endpoint URL.
-func (t *sseClientTransport) start(ctx context.Context) error {
+func (t *sseClientTransport) start(ctx context.Context) (err error) {
 	if t.closed.Load() {
 		return errors.New("transport is closed")
 	}
@@ -139,12 +137,45 @@ func (t *sseClientTransport) start(ctx context.Context) error {
 		return nil // Already started.
 	}
 
-	// Create a new context with cancellation for the SSE stream.
+	// The GET stream outlives initialization. Until its endpoint arrives,
+	// cancellation of the startup budget must also interrupt the GET request.
+	startupCtx, stopStartup := context.WithTimeout(ctx, 60*time.Second)
+	defer stopStartup()
 	sseCtx, cancel := context.WithCancel(icontext.WithoutCancel(ctx))
 	t.sseConn.mutex.Lock()
-	t.sseConn.ctx = sseCtx
+	if t.closed.Load() {
+		t.sseConn.mutex.Unlock()
+		cancel()
+		return errors.New("transport is closed")
+	}
 	t.sseConn.cancel = cancel
 	t.sseConn.mutex.Unlock()
+	startupFinished := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-startupCtx.Done():
+			cancel()
+		case <-startupFinished:
+		}
+	}()
+	streamOpened := false
+	defer func() {
+		close(startupFinished)
+		<-watcherDone
+		if cause := startupCtx.Err(); cause != nil {
+			err = fmt.Errorf("start SSE connection: %w", cause)
+		}
+		if err != nil {
+			cancel()
+			if streamOpened {
+				_ = t.close()
+			}
+			return
+		}
+		t.started.Store(true)
+	}()
 
 	// Create request to establish SSE connection
 	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, t.baseURL.String(), nil)
@@ -175,7 +206,7 @@ func (t *sseClientTransport) start(ctx context.Context) error {
 	// Send the request.
 	resp, err := t.httpReqHandler.Handle(sseCtx, t.httpClient, req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrHTTPRequestFailed, err)
+		return fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
 
 	// Check status code.
@@ -193,72 +224,46 @@ func (t *sseClientTransport) start(ctx context.Context) error {
 	}
 
 	t.sseConn.mutex.Lock()
-	t.sseConn.active = true
-	t.sseConn.bodyClose = resp.Body.Close // Save the body close function.
+	if t.closed.Load() || startupCtx.Err() != nil {
+		t.sseConn.mutex.Unlock()
+		resp.Body.Close()
+		if err := startupCtx.Err(); err != nil {
+			return err
+		}
+		return errors.New("transport is closed")
+	}
+	t.sseConn.bodyClose = resp.Body.Close
 	t.sseConn.mutex.Unlock()
 
 	// Start reading SSE events.
+	streamOpened = true
 	go t.readSSE(resp.Body)
 
-	// Wait for the endpoint to be received.
+	// Wait until the SSE server supplies the POST endpoint.
 	select {
 	case <-t.endpointChan:
-		// Endpoint received, proceed.
-		t.started.Store(true)
-		return nil
-	case <-ctx.Done():
-		t.close()
-		return fmt.Errorf("context cancelled while waiting for endpoint: %w", ctx.Err())
-	case <-time.After(60 * time.Second): // Add a timeout.
-		t.close()
-		return fmt.Errorf("timeout waiting for endpoint")
+		return sseCtx.Err()
+	case <-sseCtx.Done():
+		return fmt.Errorf("wait for SSE endpoint: %w", sseCtx.Err())
 	}
 }
 
-// readSSE continuously reads the SSE stream and processes events.
+// readSSE continuously reads the SSE stream and dispatches complete events.
 func (t *sseClientTransport) readSSE(body io.ReadCloser) {
-	defer body.Close()
-
-	br := bufio.NewReader(body)
-	var eventType, eventData string
-
-	for {
-		line, err := br.ReadString('\n')
+	defer t.close()
+	reader := newSSEEventReader(body)
+	for !t.closed.Load() {
+		event, err := reader.next()
 		if err != nil {
-			if err == io.EOF {
-				// Process any pending event before exit.
-				if eventType != "" && eventData != "" {
-					t.handleEvent(eventType, eventData)
-				}
-				break
-			}
-			if t.logger != nil {
+			if !t.closed.Load() && err != io.EOF && t.logger != nil {
 				t.logger.Errorf("Error reading SSE stream: %v", err)
 			}
-			break
+			return
 		}
-
-		// Remove only newline markers.
-		line = strings.TrimRight(line, "\r\n")
-		if line == "" {
-			// Empty line means end of event.
-			if eventType != "" && eventData != "" {
-				t.handleEvent(eventType, eventData)
-				eventType, eventData = "", ""
-			}
-			continue
-		}
-
-		// Parse the SSE line.
-		if strings.HasPrefix(line, "event:") {
-			eventType = strings.TrimSpace(line[6:])
-		} else if strings.HasPrefix(line, "data:") {
-			eventData = strings.TrimSpace(line[5:])
+		if event.data != "" {
+			t.handleEvent(event.name, event.data)
 		}
 	}
-
-	// Connection closed, clean up.
-	t.close()
 }
 
 // handleEvent processes SSE events based on their type.
@@ -266,7 +271,7 @@ func (t *sseClientTransport) handleEvent(eventType, eventData string) {
 	switch eventType {
 	case "endpoint":
 		t.handleEndpointEvent(eventData)
-	case "message":
+	case "", "message":
 		t.handleMessageEvent(eventData)
 	default:
 		if t.logger != nil {
@@ -290,85 +295,61 @@ func (t *sseClientTransport) handleEndpointEvent(endpointURL string) {
 		parsedURL = t.baseURL.ResolveReference(parsedURL)
 	}
 
-	t.endpoint = parsedURL
-	close(t.endpointChan) // Signal that the endpoint has been received.
+	t.endpointOnce.Do(func() {
+		t.endpoint = parsedURL
+		close(t.endpointChan)
+	})
 }
 
 // handleMessageEvent processes message events from the server.
 func (t *sseClientTransport) handleMessageEvent(data string) {
-	var message map[string]interface{}
+	var message struct {
+		rpcResponse
+		Method json.RawMessage `json:"method"`
+	}
 	if err := json.Unmarshal([]byte(data), &message); err != nil {
 		if t.logger != nil {
 			t.logger.Errorf("Error parsing message event: %v", err)
 		}
 		return
 	}
-
-	// Check if the message is a request, response, or notification.
-	hasID := false
-	hasMethod := false
-	if _, ok := message["id"]; ok {
-		hasID = true
-	}
-	if _, ok := message["method"]; ok {
-		hasMethod = true
-	}
-
-	if hasID && hasMethod {
-		// This is a request from the server to the client.
+	switch {
+	case len(message.ID) > 0 && len(message.Method) > 0:
 		t.handleIncomingRequest(data)
-	} else if hasID {
-		// This is a response to a previous request.
-		t.handleResponse(data)
-	} else if hasMethod {
-		// This is a notification.
+	case len(message.ID) > 0:
+		t.handleResponse(&message.rpcResponse)
+	case len(message.Method) > 0:
 		t.handleNotification(data)
-	} else {
+	default:
 		if t.logger != nil {
 			t.logger.Errorf("Received invalid message: %s", data)
 		}
 	}
 }
 
-// handleResponse processes response messages.
-func (t *sseClientTransport) handleResponse(data string) {
-	var response struct {
-		ID interface{} `json:"id"`
-	}
+// handleResponse delivers the JSON-RPC envelope to the pending request.
+func (t *sseClientTransport) handleResponse(response *rpcResponse) {
+	idStr := responseID(response.ID)
 
-	if err := json.Unmarshal([]byte(data), &response); err != nil {
-		if t.logger != nil {
-			t.logger.Errorf("Error parsing response: %v", err)
-		}
-		return
-	}
-
-	// Get the response ID as a string.
-	idStr := fmt.Sprintf("%v", response.ID)
-
-	// Find the corresponding response channel.
+	// Keep the channel open until delivery completes.
+	delivered := false
 	t.responsesMu.RLock()
 	responseChan, ok := t.responses[idStr]
-	t.responsesMu.RUnlock()
-
-	if !ok {
-		if t.logger != nil {
-			t.logger.Debugf("Received response for unknown request ID: %s", idStr)
+	if ok {
+		select {
+		case responseChan <- response:
+			delivered = true
+		default:
 		}
+	}
+	t.responsesMu.RUnlock()
+	if t.logger == nil {
 		return
 	}
-
-	// Parse the raw message.
-	rawMsg := json.RawMessage(data)
-
-	// Send the response on the channel.
-	select {
-	case responseChan <- &rawMsg:
-		// Response sent successfully.
-	default:
-		if t.logger != nil {
-			t.logger.Errorf("Response channel for ID %s is full or closed", idStr)
-		}
+	if !ok {
+		t.logger.Debugf("Received response for unknown request ID: %s", idStr)
+	} else if !delivered {
+		t.logger.Errorf("Response channel for ID %s is full", idStr)
 	}
 }
 
@@ -525,14 +506,14 @@ func (t *sseClientTransport) setRetryConfig(config *retry.Config) {
 }
 
 // sendRequest sends a request and waits for a response with retry support.
-func (t *sseClientTransport) sendRequest(ctx context.Context, req *JSONRPCRequest) (*json.RawMessage, error) {
+func (t *sseClientTransport) sendRequest(ctx context.Context, req *JSONRPCRequest) (*rpcResponse, error) {
 	// If no retry config, use original implementation
 	if t.retryConfig == nil || ctx.Value(taskRequestKey{}) == true {
 		return t.sendRequestInternal(ctx, req)
 	}
 
 	// Define the operation to be retried
-	var result *json.RawMessage
+	var result *rpcResponse
 	operation := func() error {
 		var err error
 		result, err = t.sendRequestInternal(ctx, req)
@@ -550,7 +531,7 @@ func (t *sseClientTransport) sendRequest(ctx context.Context, req *JSONRPCReques
 }
 
 // sendRequestInternal is the original implementation without retry logic
-func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONRPCRequest) (*json.RawMessage, error) {
+func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONRPCRequest) (*rpcResponse, error) {
 	// Auto-start the transport if not already started.
 	if !t.started.Load() {
 		if err := t.start(ctx); err != nil {
@@ -574,10 +555,14 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 
 	// Create a response channel.
 	idStr := fmt.Sprintf("%v", req.ID)
-	responseChan := make(chan *json.RawMessage, 1)
+	responseChan := make(chan *rpcResponse, 1)
 
 	// Register the response channel.
 	t.responsesMu.Lock()
+	if t.closed.Load() {
+		t.responsesMu.Unlock()
+		return nil, errors.New("transport is closed")
+	}
 	t.responses[idStr] = responseChan
 	t.responsesMu.Unlock()
 
@@ -618,7 +603,7 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 	}
 	resp, err := t.httpReqHandler.Handle(ctx, t.httpClient, httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrHTTPRequestFailed, err)
+		return nil, fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
 	defer resp.Body.Close()
 
@@ -633,37 +618,14 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case rawMsg, ok := <-responseChan:
+	case response, ok := <-responseChan:
 		if !ok {
 			return nil, errors.New("response channel closed")
 		}
-		// Parse the response as a JSON-RPC response.
-		var jsonResp map[string]interface{}
-		if err := json.Unmarshal(*rawMsg, &jsonResp); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrResponseParsing, err)
+		if err := response.checkResult(); err != nil {
+			return nil, err
 		}
-
-		// Check if this is an error response.
-		if _, hasError := jsonResp["error"]; hasError {
-			// Return the raw error response for error handling.
-			rawMessage := json.RawMessage(*rawMsg)
-			return &rawMessage, nil
-		}
-
-		// Extract result part.
-		resultData, ok := jsonResp["result"]
-		if !ok {
-			return nil, ErrMissingResultField
-		}
-
-		// Serialize result to JSON.
-		resultBytes, err := json.Marshal(resultData)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrResponseSerialization, err)
-		}
-
-		rawMessage := json.RawMessage(resultBytes)
-		return &rawMessage, nil
+		return response, nil
 	}
 }
 
@@ -714,7 +676,7 @@ func (t *sseClientTransport) sendNotification(ctx context.Context, notification 
 	// Send the request.
 	resp, err := t.httpReqHandler.Handle(ctx, t.httpClient, httpReq)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrHTTPRequestFailed, err)
+		return fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
 	defer resp.Body.Close()
 
@@ -739,27 +701,24 @@ func (t *sseClientTransport) close() error {
 		return nil // Already closed.
 	}
 
-	// Close the SSE connection if active.
+	// Cancel the stream before closing the body to unblock the reader.
 	t.sseConn.mutex.Lock()
-	// Close the response body first to immediately terminate the connection.
-	if t.sseConn.bodyClose != nil {
-		t.sseConn.bodyClose()
-		t.sseConn.bodyClose = nil
-	}
-	// Then cancel the context.
-	if t.sseConn.cancel != nil {
-		t.sseConn.cancel()
-		t.sseConn.cancel = nil
-	}
-	t.sseConn.active = false
+	cancel, closeBody := t.sseConn.cancel, t.sseConn.bodyClose
+	t.sseConn.cancel, t.sseConn.bodyClose = nil, nil
 	t.sseConn.mutex.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if closeBody != nil {
+		closeBody()
+	}
 
 	// Close all response channels.
 	t.responsesMu.Lock()
 	for _, ch := range t.responses {
 		close(ch)
 	}
-	t.responses = make(map[string]chan *json.RawMessage)
+	t.responses = make(map[string]chan *rpcResponse)
 	t.responsesMu.Unlock()
 
 	return nil
@@ -768,11 +727,6 @@ func (t *sseClientTransport) close() error {
 // getSessionID returns the session ID (not applicable for SSE transport).
 func (t *sseClientTransport) getSessionID() string {
 	return "" // SSE transport doesn't use session IDs in the same way as streamable-http.
-}
-
-// setSessionID sets the session ID (not applicable for SSE transport).
-func (t *sseClientTransport) setSessionID(sessionID string) {
-	// No-op for SSE transport.
 }
 
 // terminateSession terminates the session (not applicable for SSE transport).

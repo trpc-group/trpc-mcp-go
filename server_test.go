@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -585,4 +587,49 @@ func assertInstructionsJSON(t *testing.T, result map[string]interface{}, want st
 	}
 	require.True(t, present)
 	assert.Equal(t, want, got)
+}
+
+func TestServerConcurrentInitialize(t *testing.T) {
+	for _, stateless := range []bool{false, true} {
+		name := "stateful"
+		if stateless {
+			name = "stateless"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := NewServer("test", "1.0", WithStatelessMode(stateless), WithPostSSEEnabled(false))
+			const body = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for worker := 0; worker < 4; worker++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for attempt := 0; attempt < 3; attempt++ {
+						req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+						req.Header.Set("Content-Type", "application/json")
+						req.Header.Set("Accept", "application/json")
+						recorder := httptest.NewRecorder()
+						server.Handler().ServeHTTP(recorder, req)
+						if recorder.Code != http.StatusOK {
+							t.Errorf("initialize status %d: %s", recorder.Code, recorder.Body)
+							return
+						}
+						var response struct {
+							Result InitializeResult `json:"result"`
+						}
+						if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+							t.Error(err)
+							return
+						}
+						if response.Result.Capabilities.Tools == nil || !response.Result.Capabilities.Tools.ListChanged {
+							t.Error("initialize response omitted tools capability")
+						}
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+		})
+	}
 }
