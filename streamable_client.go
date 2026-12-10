@@ -52,6 +52,9 @@ type streamableHTTPClientTransport struct {
 	// Whether GET SSE is enabled
 	enableGetSSE bool
 
+	// Protects sessionID, lastEventID, enableGetSSE, and isStateless.
+	stateMutex sync.RWMutex
+
 	// Retry configuration
 	retryConfig *retry.Config
 
@@ -136,7 +139,7 @@ type transportOption func(*streamableHTTPClientTransport)
 // withClientTransportGetSSEEnabled sets whether GET SSE is enabled
 func withClientTransportGetSSEEnabled(enabled bool) transportOption {
 	return func(t *streamableHTTPClientTransport) {
-		t.enableGetSSE = enabled
+		t.setSSEEnabled(enabled)
 	}
 }
 
@@ -237,6 +240,7 @@ func (t *streamableHTTPClientTransport) send(
 	options *streamOptions,
 ) (*json.RawMessage, error) {
 	modern := t.client != nil && t.client.usesStatelessProtocol()
+	sessionID, lastEventID, stateless := t.requestState()
 	if modern {
 		var err error
 		req, err = t.client.statelessRequest(req)
@@ -262,15 +266,15 @@ func (t *streamableHTTPClientTransport) send(
 	// Set request headers - accept both SSE and JSON responses
 	httpReq.Header.Set(httputil.ContentTypeHeader, httputil.ContentTypeJSON)
 	httpReq.Header.Set(httputil.AcceptHeader, httputil.ContentTypeJSON+", "+httputil.ContentTypeSSE)
-	if t.sessionID != "" && !t.isStateless {
-		httpReq.Header.Set(httputil.SessionIDHeader, t.sessionID)
+	if sessionID != "" && !stateless {
+		httpReq.Header.Set(httputil.SessionIDHeader, sessionID)
 	}
 
 	// If lastEventID is provided, attach it to the request
 	if options != nil && options.lastEventID != "" {
 		httpReq.Header.Set(httputil.LastEventIDHeader, options.lastEventID)
-	} else if t.lastEventID != "" {
-		httpReq.Header.Set(httputil.LastEventIDHeader, t.lastEventID)
+	} else if lastEventID != "" {
+		httpReq.Header.Set(httputil.LastEventIDHeader, lastEventID)
 	}
 
 	// Add custom headers
@@ -318,11 +322,11 @@ func (t *streamableHTTPClientTransport) send(
 	// Handle session ID only for legacy requests.
 	if sessionID := httpResp.Header.Get(httputil.SessionIDHeader); !modern && sessionID != "" {
 		t.setSessionID(sessionID)
-		t.isStateless = false
-	} else if !modern && req.Method == MethodInitialize && !t.isStateless {
+		t.setStateStateless(false)
+	} else if !modern && req.Method == MethodInitialize && !stateless {
 		// If this is an initialize request and no session ID was received, auto-detect as stateless mode
-		t.isStateless = true
-		t.enableGetSSE = false // Disable GET SSE in stateless mode
+		t.setStateStateless(true)
+		t.setSSEEnabled(false) // Disable GET SSE in stateless mode
 	}
 
 	// Check content type
@@ -537,7 +541,7 @@ func (t *streamableHTTPClientTransport) handleSSEResponse(
 
 			// Process event ID
 			if strings.HasPrefix(line, "id:") {
-				t.lastEventID = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+				t.setLastEventID(strings.TrimSpace(strings.TrimPrefix(line, "id:")))
 				continue
 			}
 
@@ -626,8 +630,8 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 	// Set request headers - must accept both JSON and SSE responses per MCP specification.
 	httpReq.Header.Set(httputil.ContentTypeHeader, httputil.ContentTypeJSON)
 	httpReq.Header.Set(httputil.AcceptHeader, httputil.ContentTypeJSON+", "+httputil.ContentTypeSSE)
-	if t.sessionID != "" {
-		httpReq.Header.Set(httputil.SessionIDHeader, t.sessionID)
+	if sessionID := t.getSessionID(); sessionID != "" {
+		httpReq.Header.Set(httputil.SessionIDHeader, sessionID)
 	}
 
 	// Add custom headers
@@ -659,7 +663,7 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 
 	// Handle session ID
 	if sessionID := httpResp.Header.Get(httputil.SessionIDHeader); sessionID != "" {
-		t.sessionID = sessionID
+		t.setSessionID(sessionID)
 	}
 
 	// Check status code
@@ -705,12 +709,58 @@ func (t *streamableHTTPClientTransport) close() error {
 
 // GetSessionID gets the session ID
 func (t *streamableHTTPClientTransport) getSessionID() string {
+	t.stateMutex.RLock()
+	defer t.stateMutex.RUnlock()
 	return t.sessionID
 }
 
 // SetSessionID sets the session ID
 func (t *streamableHTTPClientTransport) setSessionID(sessionID string) {
+	t.stateMutex.Lock()
+	defer t.stateMutex.Unlock()
 	t.sessionID = sessionID
+}
+
+func (t *streamableHTTPClientTransport) requestState() (string, string, bool) {
+	t.stateMutex.RLock()
+	defer t.stateMutex.RUnlock()
+	return t.sessionID, t.lastEventID, t.isStateless
+}
+
+func (t *streamableHTTPClientTransport) getLastEventID() string {
+	t.stateMutex.RLock()
+	defer t.stateMutex.RUnlock()
+	return t.lastEventID
+}
+
+func (t *streamableHTTPClientTransport) setLastEventID(eventID string) {
+	t.stateMutex.Lock()
+	defer t.stateMutex.Unlock()
+	t.lastEventID = eventID
+}
+
+func (t *streamableHTTPClientTransport) setSSEEnabled(enabled bool) {
+	t.stateMutex.Lock()
+	defer t.stateMutex.Unlock()
+	t.enableGetSSE = enabled
+}
+
+func (t *streamableHTTPClientTransport) sseEnabled() bool {
+	t.stateMutex.RLock()
+	defer t.stateMutex.RUnlock()
+	return t.enableGetSSE
+}
+
+func (t *streamableHTTPClientTransport) setStateStateless(stateless bool) {
+	t.stateMutex.Lock()
+	defer t.stateMutex.Unlock()
+	t.isStateless = stateless
+}
+
+func (t *streamableHTTPClientTransport) stateStateless() bool {
+	t.stateMutex.RLock()
+	defer t.stateMutex.RUnlock()
+	return t.isStateless
 }
 
 // Establish GET SSE connection
@@ -751,7 +801,8 @@ func (t *streamableHTTPClientTransport) establishGetSSE(parentCtx context.Contex
 // Connect to GET SSE endpoint
 func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context) error {
 	// Check if there's a session ID
-	if t.sessionID == "" {
+	sessionID := t.getSessionID()
+	if sessionID == "" {
 		return fmt.Errorf("cannot establish GET SSE connection: session ID is empty")
 	}
 
@@ -766,9 +817,9 @@ func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context) error
 
 	// Set necessary headers
 	req.Header.Set(httputil.AcceptHeader, httputil.ContentTypeSSE)
-	req.Header.Set(httputil.SessionIDHeader, t.sessionID)
-	if t.lastEventID != "" {
-		req.Header.Set(httputil.LastEventIDHeader, t.lastEventID)
+	req.Header.Set(httputil.SessionIDHeader, sessionID)
+	if lastEventID := t.getLastEventID(); lastEventID != "" {
+		req.Header.Set(httputil.LastEventIDHeader, lastEventID)
 	}
 
 	// Add custom headers
@@ -785,7 +836,7 @@ func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context) error
 		}
 	}
 
-	t.logger.Debugf("Attempting to establish GET SSE connection, session ID: %s", t.sessionID)
+	t.logger.Debugf("Attempting to establish GET SSE connection, session ID: %s", sessionID)
 
 	// Send request
 	resp, err := t.httpReqHandler.Handle(ctx, t.httpClient, req)
@@ -805,7 +856,7 @@ func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context) error
 	}
 
 	// Handle response
-	t.logger.Debugf("GET SSE connection established, session ID: %s", t.sessionID)
+	t.logger.Debugf("GET SSE connection established, session ID: %s", sessionID)
 
 	// Handle SSE event stream
 	return t.handleGetSSEEvents(ctx, resp.Body)
@@ -838,7 +889,7 @@ func (t *streamableHTTPClientTransport) handleGetSSEEvents(ctx context.Context, 
 			if strings.HasPrefix(line, "id:") {
 				eventID = strings.TrimPrefix(line, "id:")
 				eventID = strings.TrimSpace(eventID)
-				t.lastEventID = eventID
+				t.setLastEventID(eventID)
 			} else if strings.HasPrefix(line, "data:") {
 				data := strings.TrimPrefix(line, "data:")
 				data = strings.TrimSpace(data)
@@ -857,7 +908,7 @@ func (t *streamableHTTPClientTransport) handleGetSSEEvents(ctx context.Context, 
 // Process SSE event.
 func (t *streamableHTTPClientTransport) processSSEEvent(eventID, eventData string) {
 	// Store the last event ID for connection recovery.
-	t.lastEventID = eventID
+	t.setLastEventID(eventID)
 
 	// Skip empty events.
 	if eventData == "" {
@@ -996,8 +1047,8 @@ func (t *streamableHTTPClientTransport) sendResponseToServer(response interface{
 	}
 
 	// Add session ID if available
-	if t.sessionID != "" {
-		httpReq.Header.Set(httputil.SessionIDHeader, t.sessionID) // Use correct MCP protocol header: Mcp-Session-Id.
+	if sessionID := t.getSessionID(); sessionID != "" {
+		httpReq.Header.Set(httputil.SessionIDHeader, sessionID) // Use correct MCP protocol header: Mcp-Session-Id.
 	}
 
 	var resp *http.Response
@@ -1032,8 +1083,9 @@ func (t *streamableHTTPClientTransport) terminateSession(ctx context.Context) er
 	}
 
 	// Set session ID header
-	if t.sessionID != "" {
-		httpReq.Header.Set(httputil.SessionIDHeader, t.sessionID)
+	sessionID := t.getSessionID()
+	if sessionID != "" {
+		httpReq.Header.Set(httputil.SessionIDHeader, sessionID)
 	} else {
 		return fmt.Errorf("no active session")
 	}
@@ -1064,7 +1116,7 @@ func (t *streamableHTTPClientTransport) terminateSession(ctx context.Context) er
 	}
 
 	// Session successfully terminated, clear session ID
-	t.sessionID = ""
+	t.setSessionID("")
 
 	return nil
 }
@@ -1078,7 +1130,7 @@ func (t *streamableHTTPClientTransport) terminateSession(ctx context.Context) er
 // If it returns true, the client is currently running in stateless mode and will not include
 // a session ID in requests or attempt to establish GET SSE connections.
 func (t *streamableHTTPClientTransport) isStatelessMode() bool {
-	return t.isStateless || (t.client != nil && t.client.usesStatelessProtocol())
+	return t.stateStateless() || (t.client != nil && t.client.usesStatelessProtocol())
 }
 
 // sendRequestWithStream sends a request with streaming options
@@ -1092,12 +1144,12 @@ func (t *streamableHTTPClientTransport) sendRequestWithStream(
 
 // establishGetSSEConnection attempts to establish a GET SSE connection if enabled
 func (t *streamableHTTPClientTransport) establishGetSSEConnection(ctx context.Context) {
-	if !t.enableGetSSE {
+	if !t.sseEnabled() {
 		t.logger.Debug("GET SSE is not enabled, will not establish GET SSE connection")
 		return
 	}
 
-	if t.sessionID == "" {
+	if t.getSessionID() == "" {
 		t.logger.Debug("Session ID is empty, cannot establish GET SSE connection")
 		return
 	}
