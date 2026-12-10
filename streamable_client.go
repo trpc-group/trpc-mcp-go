@@ -342,7 +342,8 @@ func (t *streamableHTTPClientTransport) send(
 
 	// Check content type
 	contentType := httpResp.Header.Get(httputil.ContentTypeHeader)
-	if strings.Contains(contentType, httputil.ContentTypeSSE) && (!modern || httpResp.StatusCode == http.StatusOK) {
+	successStatus := httpResp.StatusCode >= http.StatusOK && httpResp.StatusCode < http.StatusMultipleChoices
+	if strings.Contains(contentType, httputil.ContentTypeSSE) && successStatus && (!modern || httpResp.StatusCode == http.StatusOK) {
 		// Handle response as SSE
 		raw, err := t.handleSSEResponse(ctx, httpResp, req.ID, options, state.generation)
 		if modern && err == nil {
@@ -353,25 +354,18 @@ func (t *streamableHTTPClientTransport) send(
 
 	// Modern servers carry protocol errors in non-2xx JSON responses too.
 	if modern {
-		body, err := io.ReadAll(httpResp.Body)
-		if err != nil {
-			return nil, err
-		}
-		raw, parseErr := statelessHTTPResponse(body, req.ID, httpResp.StatusCode)
-		if parseErr != nil {
-			return nil, fmt.Errorf("stateless HTTP status %d: %w", httpResp.StatusCode, parseErr)
-		}
-		if httpResp.StatusCode != http.StatusOK && len(raw.Error) == 0 {
-			return nil, fmt.Errorf("unexpected stateless HTTP status %d", httpResp.StatusCode)
-		}
-		return validateStatelessResult(raw, req.Method, t.client.tasksEnabled)
+		return t.readStatelessResponse(ctx, httpResp, req)
 	}
 
 	// If not SSE, handle as JSON
 
 	// Check status code
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: status code %d", ErrHTTPRequestFailed, httpResp.StatusCode)
+		return nil, &HTTPStatusError{
+			StatusCode: httpResp.StatusCode,
+			Method:     req.Method,
+			cause:      fmt.Errorf("%w: status code %d", ErrHTTPRequestFailed, httpResp.StatusCode),
+		}
 	}
 
 	// Read response body
@@ -388,6 +382,34 @@ func (t *streamableHTTPClientTransport) send(
 		return nil, err
 	}
 	return &response, nil
+}
+
+func (t *streamableHTTPClientTransport) readStatelessResponse(
+	ctx context.Context,
+	resp *http.Response,
+	req *JSONRPCRequest,
+) (*rpcResponse, error) {
+	var status rpcHTTPStatus
+	if resp.StatusCode != http.StatusOK {
+		status.code = resp.StatusCode
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, status.wrap(req.Method, err)
+	}
+	response, err := statelessHTTPResponse(body, req.ID, resp.StatusCode)
+	if err != nil {
+		return nil, status.wrap(req.Method, fmt.Errorf("stateless HTTP status %d: %w", resp.StatusCode, err))
+	}
+	if status.code != 0 {
+		if len(response.Error) == 0 {
+			return nil, status.wrap(req.Method, fmt.Errorf("unexpected stateless HTTP status %d", resp.StatusCode))
+		}
+		if observed, ok := ctx.Value(rpcHTTPStatusKey{}).(*rpcHTTPStatus); ok {
+			*observed = status
+		}
+	}
+	return validateStatelessResult(response, req.Method, t.client.tasksEnabled)
 }
 
 // processEventData handles a complete JSON-RPC message from a POST SSE event.

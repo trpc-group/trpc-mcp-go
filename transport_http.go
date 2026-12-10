@@ -9,6 +9,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"trpc.group/trpc-go/trpc-mcp-go/internal/retry"
@@ -99,6 +100,43 @@ var (
 	// ErrInvalidResponseType is returned when response type is invalid
 	ErrInvalidResponseType = errors.New("invalid response type")
 )
+
+// HTTPStatusError reports an unexpected HTTP response status for an MCP request.
+// Use errors.As to read the status and errors.Is or errors.As to inspect the cause.
+type HTTPStatusError struct {
+	// StatusCode is the status received from the HTTP server.
+	StatusCode int
+	// Method is the MCP request method, such as "tools/call" or "tasks/get".
+	// It is empty for errors opening the legacy SSE connection.
+	Method string
+	cause  error
+}
+
+// Error describes the HTTP failure.
+func (e *HTTPStatusError) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return fmt.Sprintf("unexpected HTTP status %d", e.StatusCode)
+}
+
+// Unwrap returns the underlying transport or protocol error.
+func (e *HTTPStatusError) Unwrap() error { return e.cause }
+
+type rpcHTTPStatusKey struct{}
+
+// rpcHTTPStatus associates an HTTP status with the JSON-RPC error in the same
+// response. Transport retry treats the decoded response as received.
+type rpcHTTPStatus struct {
+	code int
+}
+
+func (s rpcHTTPStatus) wrap(method string, err error) error {
+	if s.code == 0 {
+		return err
+	}
+	return &HTTPStatusError{StatusCode: s.code, Method: method, cause: err}
+}
 
 // transport represents the interface for the communication transport layer
 type transport interface {

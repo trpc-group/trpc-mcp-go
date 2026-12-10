@@ -60,6 +60,19 @@ type JSONRPCError struct {
 	} `json:"error"`
 }
 
+// ToolCallRPCError carries the server's JSON-RPC error for CallTool when task
+// polling is disabled. It can be retrieved with errors.As.
+type ToolCallRPCError struct {
+	Code    int
+	Message string
+	Data    interface{}
+}
+
+// Error describes the tool call's JSON-RPC failure.
+func (e *ToolCallRPCError) Error() string {
+	return fmt.Sprintf("%s (code: %d)", e.Message, e.Code)
+}
+
 // JSONRPCNotification represents a JSON-RPC notification
 // Conforms to the JSONRPCNotification definition in schema.json
 type JSONRPCNotification struct {
@@ -297,4 +310,23 @@ func responseID(id json.RawMessage) string {
 		return text
 	}
 	return string(id)
+}
+
+// toolCallError converts a JSON-RPC error envelope into a ToolCallRPCError,
+// keeping the server's error data available through errors.As.
+func (r *rpcResponse) toolCallError(operation string) error {
+	if len(r.Error) == 0 {
+		return nil
+	}
+	var rpcErr struct {
+		Code    int         `json:"code"`
+		Message string      `json:"message"`
+		Data    interface{} `json:"data,omitempty"`
+	}
+	if err := json.Unmarshal(r.Error, &rpcErr); err != nil {
+		return fmt.Errorf("failed to parse error response: %w", err)
+	}
+	return fmt.Errorf("%s: %w", operation, &ToolCallRPCError{
+		Code: rpcErr.Code, Message: rpcErr.Message, Data: rpcErr.Data,
+	})
 }

@@ -55,6 +55,33 @@ trpc-mcp-go supports three transport mechanisms for different deployment scenari
 
 See [Tasks client scope, usage and validation](TASKS.md) for the opt-in SEP-2663 client and explicit stateless HTTP discovery.
 
+## Inspect tool call errors
+
+Use `errors.As` with the error returned by `CallTool` to read the HTTP status
+and the MCP request method. The method identifies the request that failed, for
+example `tools/call` for a submission or `tasks/get` while waiting for a task.
+
+```go
+result, err := client.CallTool(ctx, request)
+var httpErr *mcp.HTTPStatusError
+if errors.As(err, &httpErr) {
+    log.Printf("MCP %s returned HTTP %d", httpErr.Method, httpErr.StatusCode)
+}
+var rpcErr *mcp.ToolCallRPCError
+if errors.As(err, &rpcErr) {
+    log.Printf("MCP tool call returned JSON-RPC code %d", rpcErr.Code)
+}
+if err == nil && result.IsError {
+    log.Print("MCP tool returned an execution error")
+}
+```
+
+Stateless HTTP failures can carry both an HTTP status and a JSON-RPC error.
+Calls using `WithTasks` expose JSON-RPC failures as `*mcp.TaskRPCError` and
+preserve the task handle in `*mcp.TaskError` when available. Transport failures
+with no HTTP response retain their underlying error, including context
+cancellation and deadlines.
+
 ## Installation
 
 ```bash

@@ -534,7 +534,9 @@ func (c *Client) listTools(ctx context.Context, listToolsReq *ListToolsRequest) 
 
 // CallTool calls a tool. In stateless mode it discovers the tool schema in the
 // current authorization context before submission to derive parameter headers.
-// WithTasks enables task polling.
+// WithTasks enables task polling. Use errors.As to inspect HTTPStatusError,
+// ToolCallRPCError, and TaskRPCError. A tool failure may also be returned in
+// CallToolResult.IsError.
 func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*CallToolResult, error) {
 	if c.tasksEnabled {
 		taskCtx, finish, err := c.beginTaskCall(ctx)
@@ -566,6 +568,11 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 		return c.callToolTask(ctx, callToolReq)
 	}
 
+	var status rpcHTTPStatus
+	if c.usesStatelessProtocol() {
+		ctx = context.WithValue(ctx, rpcHTTPStatusKey{}, &status)
+	}
+
 	// Create request
 	requestID := c.requestID.Add(1)
 	req := &JSONRPCRequest{
@@ -582,8 +589,8 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 		return nil, fmt.Errorf("tool call request failed: %w", err)
 	}
 
-	if err := response.responseError("tool call"); err != nil {
-		return nil, err
+	if err := response.toolCallError("tool call error"); err != nil {
+		return nil, status.wrap(req.Method, err)
 	}
 
 	return parseCallToolResult(&response.Result)
