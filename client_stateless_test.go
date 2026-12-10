@@ -132,7 +132,7 @@ func TestStatelessProtocolErrorsDoNotFallback(t *testing.T) {
 			_, err := client.Initialize(context.Background(), nil)
 			require.ErrorContains(t, err, "-32022")
 			require.EqualValues(t, 1, calls.Load())
-			require.False(t, client.initialized)
+			require.Equal(t, StateDisconnected, client.GetState())
 		})
 	}
 }
@@ -187,7 +187,7 @@ func TestStatelessSSEClosesAfterResult(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("SSE response body was not closed")
 	}
-	require.Empty(t, client.transport.(*streamableHTTPClientTransport).lastEventID)
+	require.Empty(t, client.transport.(*streamableHTTPClientTransport).requestState().lastEventID)
 }
 
 func TestStatelessConcurrentMetadataDoesNotMutateParams(t *testing.T) {
@@ -211,13 +211,13 @@ func TestStatelessRejectsMalformedResponses(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required"}}`,
 		`{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete"},"error":{"code":-32000}}`,
 	} {
-		_, err := statelessResponse([]byte(raw), 1)
+		_, err := statelessHTTPResponse([]byte(raw), 1, http.StatusOK)
 		require.Error(t, err)
 	}
-	raw := json.RawMessage(`{"resultType":"task","taskId":"unexpected"}`)
-	_, err := validateStatelessResult(&raw, MethodToolsList, true)
+	response := &rpcResponse{Result: json.RawMessage(`{"resultType":"task","taskId":"unexpected"}`)}
+	_, err := validateStatelessResult(response, MethodToolsList, true)
 	require.Error(t, err)
-	_, err = validateStatelessResult(&raw, MethodToolsCall, false)
+	_, err = validateStatelessResult(response, MethodToolsCall, false)
 	require.Error(t, err)
 }
 
@@ -230,7 +230,7 @@ func TestStatelessDiscoveryRejectsUnsupportedVersion(t *testing.T) {
 	})
 	_, err := client.Initialize(context.Background(), nil)
 	require.ErrorContains(t, err, "does not advertise")
-	require.False(t, client.initialized)
+	require.Equal(t, StateDisconnected, client.GetState())
 }
 
 func TestStatelessDiscoveryRejectsLegacyParameters(t *testing.T) {
@@ -241,7 +241,7 @@ func TestStatelessDiscoveryRejectsLegacyParameters(t *testing.T) {
 	request.Params.ProtocolVersion = ProtocolVersion_2025_03_26
 	_, err := client.Initialize(context.Background(), request)
 	require.ErrorContains(t, err, "initialize parameters")
-	require.False(t, client.initialized)
+	require.Equal(t, StateDisconnected, client.GetState())
 	unsupported := &Client{protocolVersion: ProtocolVersion_2026_07_28}
 	_, err = unsupported.Initialize(context.Background(), nil)
 	require.ErrorContains(t, err, "requires streamable HTTP")

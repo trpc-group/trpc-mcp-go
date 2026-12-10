@@ -38,16 +38,12 @@ func (c *Client) discover(ctx context.Context, initReq *InitializeRequest) (*Ini
 	if initReq != nil && !isZeroStruct(initReq.Params) {
 		return nil, errors.New("stateless discovery uses client options; initialize parameters are not supported")
 	}
-	raw, err := c.transport.sendRequest(ctx, newJSONRPCRequest(c.requestID.Add(1), "server/discover", nil))
+	response, err := c.transport.sendRequest(ctx, newJSONRPCRequest(c.requestID.Add(1), "server/discover", nil))
 	if err != nil {
 		return nil, fmt.Errorf("server discovery failed: %w", err)
 	}
-	if isErrorResponse(raw) {
-		rpcErr, err := parseRawMessageToError(raw)
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("server discovery error: %s (code: %d)", rpcErr.Error.Message, rpcErr.Error.Code)
+	if err := response.responseError("server discovery"); err != nil {
+		return nil, err
 	}
 	var result struct {
 		Result
@@ -55,7 +51,7 @@ func (c *Client) discover(ctx context.Context, initReq *InitializeRequest) (*Ini
 		Capabilities      ServerCapabilities `json:"capabilities"`
 		Instructions      string             `json:"instructions"`
 	}
-	if err := json.Unmarshal(*raw, &result); err != nil {
+	if err := json.Unmarshal(response.Result, &result); err != nil {
 		return nil, err
 	}
 	compatible := false
@@ -77,9 +73,6 @@ func (c *Client) discover(ctx context.Context, initReq *InitializeRequest) (*Ini
 			return nil, err
 		}
 	}
-	c.initialized = true
-	c.setState(StateInitialized)
-	c.openTaskCalls()
 	return &InitializeResult{Result: result.Result, ProtocolVersion: c.protocolVersion,
 		ServerInfo: info, Capabilities: result.Capabilities, Instructions: result.Instructions}, nil
 }
@@ -160,74 +153,74 @@ func encodeMCPHeader(value string) string {
 	return value
 }
 
-// statelessResponse validates a response whose ID must match the request,
-// including responses received over SSE.
-func statelessResponse(data []byte, id interface{}) (*json.RawMessage, error) {
-	return statelessHTTPResponse(data, id, http.StatusOK)
+// statelessHTTPResponse validates an HTTP response and preserves the RPC
+// envelope so an error field inside a successful result is treated as data.
+func statelessHTTPResponse(data []byte, id interface{}, status int) (*rpcResponse, error) {
+	var response rpcResponse
+	if err := json.Unmarshal(data, &response); err != nil {
+		return nil, err
+	}
+	if err := validateStatelessResponse(&response, id, status); err != nil {
+		return nil, err
+	}
+	return &response, nil
 }
 
-// statelessHTTPResponse preserves valid JSON-RPC errors with an unknown ID only
-// on non-2xx HTTP rejections, such as an Origin rejection before body processing.
-func statelessHTTPResponse(data []byte, id interface{}, status int) (*json.RawMessage, error) {
-	var envelope struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Result  json.RawMessage `json:"result"`
-		Error   json.RawMessage `json:"error"`
-	}
-	if err := json.Unmarshal(data, &envelope); err != nil {
-		return nil, err
-	}
+// validateStatelessResponse allows an unknown ID for an RPC error on a non-2xx
+// HTTP rejection, such as an Origin rejection before body processing.
+func validateStatelessResponse(response *rpcResponse, id interface{}, status int) error {
 	wantID, err := json.Marshal(id)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if envelope.JSONRPC != "2.0" {
-		return nil, errors.New("invalid stateless response version or request id")
+	if response.JSONRPC != "2.0" {
+		return errors.New("invalid stateless response version or request id")
 	}
-	if len(envelope.Error) != 0 {
-		if len(envelope.Result) != 0 {
-			return nil, errors.New("response contains both result and error")
+	if len(response.Error) != 0 {
+		if len(response.Result) != 0 {
+			return errors.New("response contains both result and error")
 		}
 		var rpcError struct {
 			Code    *int64  `json:"code"`
 			Message *string `json:"message"`
 		}
-		if err := json.Unmarshal(envelope.Error, &rpcError); err != nil || rpcError.Code == nil || rpcError.Message == nil {
-			return nil, errors.New("invalid stateless JSON-RPC error")
+		if err := json.Unmarshal(response.Error, &rpcError); err != nil || rpcError.Code == nil || rpcError.Message == nil {
+			return errors.New("invalid stateless JSON-RPC error")
 		}
-		missingErrorID := (len(envelope.ID) == 0 || bytes.Equal(bytes.TrimSpace(envelope.ID), []byte("null"))) &&
+		missingErrorID := (len(response.ID) == 0 || bytes.Equal(bytes.TrimSpace(response.ID), []byte("null"))) &&
 			(status < http.StatusOK || status >= http.StatusMultipleChoices)
-		if !bytes.Equal(envelope.ID, wantID) && !missingErrorID {
-			return nil, errors.New("invalid stateless response version or request id")
+		if !bytes.Equal(response.ID, wantID) && !missingErrorID {
+			return errors.New("invalid stateless response version or request id")
 		}
-		raw := json.RawMessage(data)
-		return &raw, nil
+		return nil
 	}
-	if !bytes.Equal(envelope.ID, wantID) {
-		return nil, errors.New("invalid stateless response version or request id")
+	if !bytes.Equal(response.ID, wantID) {
+		return errors.New("invalid stateless response version or request id")
 	}
 	var result struct {
 		ResultType string `json:"resultType"`
 	}
-	if err := json.Unmarshal(envelope.Result, &result); err != nil {
-		return nil, err
+	if err := json.Unmarshal(response.Result, &result); err != nil {
+		return err
 	}
 	if result.ResultType != "complete" && result.ResultType != "task" {
-		return nil, fmt.Errorf("unsupported stateless resultType %q", result.ResultType)
+		return fmt.Errorf("unsupported stateless resultType %q", result.ResultType)
 	}
-	return &envelope.Result, nil
+	return nil
 }
 
-func validateStatelessResult(raw *json.RawMessage, method string, tasks bool) (*json.RawMessage, error) {
+func validateStatelessResult(response *rpcResponse, method string, tasks bool) (*rpcResponse, error) {
+	if len(response.Error) > 0 {
+		return response, nil
+	}
 	var result struct {
 		ResultType string `json:"resultType"`
 	}
-	if err := json.Unmarshal(*raw, &result); err != nil {
+	if err := json.Unmarshal(response.Result, &result); err != nil {
 		return nil, err
 	}
 	if result.ResultType == "task" && (method != MethodToolsCall || !tasks) {
 		return nil, errors.New("unexpected task result for a request without task support")
 	}
-	return raw, nil
+	return response, nil
 }

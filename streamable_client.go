@@ -7,7 +7,6 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -40,39 +39,24 @@ type streamableHTTPClientTransport struct {
 	// Custom HTTP headers to be added to all requests
 	httpHeaders http.Header
 
-	// Session ID
-	sessionID string
-
 	// Notification handlers
 	notificationHandlers map[string]NotificationHandler
-
-	// Last event ID (for connection recovery)
-	lastEventID string
 
 	// Whether GET SSE is enabled
 	enableGetSSE bool
 
-	// Protects sessionID, lastEventID, enableGetSSE, and isStateless.
+	// stateMutex protects session and getSSEConn.
 	stateMutex sync.RWMutex
+	session    streamableSessionState
 
 	// Retry configuration
 	retryConfig *retry.Config
 
 	// GET SSE connection
-	getSSEConn struct {
-		active bool
-		ctx    context.Context
-		cancel context.CancelFunc
-		mutex  sync.Mutex
-	}
+	getSSEConn *getSSEClientConnection
 
 	// Notification handlers mutex
 	handlersMutex sync.RWMutex
-
-	// Whether in stateless mode
-	// In stateless mode, the client will not send a session ID and will not attempt to establish a GET SSE connection.
-	// This field is set by auto-detection when no session ID is provided in the initialize response.
-	isStateless bool
 
 	// Logger for this client transport.
 	logger Logger
@@ -89,6 +73,19 @@ type streamableHTTPClientTransport struct {
 
 	// Client reference for accessing rootsProvider.
 	client *Client
+}
+
+type streamableSessionState struct {
+	id          string
+	lastEventID string
+	stateless   bool
+	generation  uint64
+	closed      bool
+}
+
+type getSSEClientConnection struct {
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // NotificationHandler is a handler for notifications.
@@ -139,7 +136,7 @@ type transportOption func(*streamableHTTPClientTransport)
 // withClientTransportGetSSEEnabled sets whether GET SSE is enabled
 func withClientTransportGetSSEEnabled(enabled bool) transportOption {
 	return func(t *streamableHTTPClientTransport) {
-		t.setSSEEnabled(enabled)
+		t.enableGetSSE = enabled
 	}
 }
 
@@ -195,8 +192,17 @@ func withTransportHTTPReqHandlerOption(option HTTPReqHandlerOption) transportOpt
 	}
 }
 
-// start is a no-op for streamableHTTPClientTransport.
+// start reopens a closed transport before an explicit initialization.
 func (t *streamableHTTPClientTransport) start(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t.stateMutex.Lock()
+	defer t.stateMutex.Unlock()
+	if t.session.closed {
+		t.session.generation++
+		t.session.closed = false
+	}
 	return nil
 }
 
@@ -209,17 +215,17 @@ func (t *streamableHTTPClientTransport) setRetryConfig(config *retry.Config) {
 func (t *streamableHTTPClientTransport) sendRequest(
 	ctx context.Context,
 	req *JSONRPCRequest,
-) (*json.RawMessage, error) {
-	// If no retry config, use original implementation
+) (*rpcResponse, error) {
+	generation := t.requestState().generation
 	if t.retryConfig == nil || ctx.Value(taskRequestKey{}) == true {
-		return t.send(ctx, req, nil)
+		return t.send(ctx, req, nil, generation)
 	}
 
 	// Define the operation to be retried
-	var result *json.RawMessage
+	var result *rpcResponse
 	operation := func() error {
 		var err error
-		result, err = t.send(ctx, req, nil)
+		result, err = t.send(ctx, req, nil, generation)
 		return err
 	}
 
@@ -238,9 +244,16 @@ func (t *streamableHTTPClientTransport) send(
 	ctx context.Context,
 	req *JSONRPCRequest,
 	options *streamOptions,
-) (*json.RawMessage, error) {
+	generation uint64,
+) (*rpcResponse, error) {
+	state := t.requestState()
+	if state.closed || state.generation != generation {
+		return nil, ErrSessionExpired
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	modern := t.client != nil && t.client.usesStatelessProtocol()
-	sessionID, lastEventID, stateless := t.requestState()
 	if modern {
 		var err error
 		req, err = t.client.statelessRequest(req)
@@ -266,15 +279,15 @@ func (t *streamableHTTPClientTransport) send(
 	// Set request headers - accept both SSE and JSON responses
 	httpReq.Header.Set(httputil.ContentTypeHeader, httputil.ContentTypeJSON)
 	httpReq.Header.Set(httputil.AcceptHeader, httputil.ContentTypeJSON+", "+httputil.ContentTypeSSE)
-	if sessionID != "" && !stateless {
-		httpReq.Header.Set(httputil.SessionIDHeader, sessionID)
+	if state.id != "" && !state.stateless {
+		httpReq.Header.Set(httputil.SessionIDHeader, state.id)
 	}
 
 	// If lastEventID is provided, attach it to the request
 	if options != nil && options.lastEventID != "" {
 		httpReq.Header.Set(httputil.LastEventIDHeader, options.lastEventID)
-	} else if lastEventID != "" {
-		httpReq.Header.Set(httputil.LastEventIDHeader, lastEventID)
+	} else if state.lastEventID != "" {
+		httpReq.Header.Set(httputil.LastEventIDHeader, state.lastEventID)
 	}
 
 	// Add custom headers
@@ -314,26 +327,24 @@ func (t *streamableHTTPClientTransport) send(
 	// Send request using the handler
 	httpResp, err := t.httpReqHandler.Handle(ctx, t.httpClient, httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrHTTPRequestFailed, err)
+		return nil, fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
 
 	defer httpResp.Body.Close()
 
-	// Handle session ID only for legacy requests.
-	if sessionID := httpResp.Header.Get(httputil.SessionIDHeader); !modern && sessionID != "" {
-		t.setSessionID(sessionID)
-		t.setStateStateless(false)
-	} else if !modern && req.Method == MethodInitialize && !stateless {
-		// If this is an initialize request and no session ID was received, auto-detect as stateless mode
-		t.setStateStateless(true)
-		t.setSSEEnabled(false) // Disable GET SSE in stateless mode
+	// A legacy server assigns the session ID in its initialize response.
+	if !modern && req.Method == MethodInitialize {
+		id := httpResp.Header.Get(httputil.SessionIDHeader)
+		if !t.acceptSession(state.generation, id) {
+			return nil, ErrSessionExpired
+		}
 	}
 
 	// Check content type
 	contentType := httpResp.Header.Get(httputil.ContentTypeHeader)
 	if strings.Contains(contentType, httputil.ContentTypeSSE) && (!modern || httpResp.StatusCode == http.StatusOK) {
 		// Handle response as SSE
-		raw, err := t.handleSSEResponse(ctx, httpResp, req.ID, options)
+		raw, err := t.handleSSEResponse(ctx, httpResp, req.ID, options, state.generation)
 		if modern && err == nil {
 			return validateStatelessResult(raw, req.Method, t.client.tasksEnabled)
 		}
@@ -350,7 +361,7 @@ func (t *streamableHTTPClientTransport) send(
 		if parseErr != nil {
 			return nil, fmt.Errorf("stateless HTTP status %d: %w", httpResp.StatusCode, parseErr)
 		}
-		if httpResp.StatusCode != http.StatusOK && !isErrorResponse(raw) {
+		if httpResp.StatusCode != http.StatusOK && len(raw.Error) == 0 {
 			return nil, fmt.Errorf("unexpected stateless HTTP status %d", httpResp.StatusCode)
 		}
 		return validateStatelessResult(raw, req.Method, t.client.tasksEnabled)
@@ -369,86 +380,51 @@ func (t *streamableHTTPClientTransport) send(
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	// Parse the response as a JSON-RPC response
-	var jsonResp map[string]json.RawMessage
-	if err := json.Unmarshal(respBytes, &jsonResp); err != nil {
+	var response rpcResponse
+	if err := json.Unmarshal(respBytes, &response); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrResponseParsing, err)
 	}
-
-	// Check if this is an error response
-	if _, hasError := jsonResp["error"]; hasError {
-		// Return the raw error response for error handling
-		rawMessage := json.RawMessage(respBytes)
-		return &rawMessage, nil
+	if err := response.checkResult(); err != nil {
+		return nil, err
 	}
-
-	result, ok := jsonResp["result"]
-	if !ok {
-		return nil, ErrMissingResultField
-	}
-	return &result, nil
+	return &response, nil
 }
 
-// processEventData processes SSE event data and returns the processed message
+// processEventData handles a complete JSON-RPC message from a POST SSE event.
 func (t *streamableHTTPClientTransport) processEventData(
 	data string,
 	reqID interface{},
 	handlers map[string]NotificationHandler,
-) (*json.RawMessage, error) {
-	// Create a raw message from the data
-	rawMessage := json.RawMessage(data)
-
-	if t.client != nil && t.client.usesStatelessProtocol() {
-		var envelope map[string]json.RawMessage
-		if err := json.Unmarshal(rawMessage, &envelope); err != nil {
-			return nil, err
-		}
-		if _, hasID := envelope["id"]; hasID {
-			return statelessResponse([]byte(data), reqID)
-		}
-		return t.handleNotificationMessage(rawMessage, handlers)
+	modern bool,
+) (*rpcResponse, error) {
+	raw := json.RawMessage(data)
+	var response rpcResponse
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return nil, err
 	}
-
-	// First, check if it's a response to our request by looking at the ID
-	var jsonResp map[string]json.RawMessage
-	if err := json.Unmarshal(rawMessage, &jsonResp); err == nil {
-		var id interface{}
-		if encodedID, hasID := jsonResp["id"]; hasID &&
-			json.Unmarshal(encodedID, &id) == nil && fmt.Sprintf("%v", id) == fmt.Sprintf("%v", reqID) {
-			return t.handleResponseMessage(jsonResp, &rawMessage)
+	if len(response.ID) > 0 {
+		if modern {
+			if err := validateStatelessResponse(&response, reqID, http.StatusOK); err != nil {
+				return nil, err
+			}
+			return &response, nil
+		}
+		if responseID(response.ID) == fmt.Sprint(reqID) && response.checkResult() == nil {
+			return &response, nil
 		}
 	}
 
-	// Check if it's a notification
-	return t.handleNotificationMessage(rawMessage, handlers)
-}
-
-// handleResponseMessage processes a response message and returns the result
-func (t *streamableHTTPClientTransport) handleResponseMessage(
-	jsonResp map[string]json.RawMessage,
-	rawMessage *json.RawMessage,
-) (*json.RawMessage, error) {
-	// Check if it's an error response
-	if _, hasError := jsonResp["error"]; hasError {
-		t.logger.Infof("Received error response for ID: %s", jsonResp["id"])
-		return rawMessage, nil
-	}
-
-	if result, hasResult := jsonResp["result"]; hasResult {
-		return &result, nil
-	}
-
-	return nil, nil
+	return nil, t.handleNotificationMessage(raw, handlers)
 }
 
 // handleNotificationMessage processes a notification message
 func (t *streamableHTTPClientTransport) handleNotificationMessage(
 	rawMessage json.RawMessage,
 	handlers map[string]NotificationHandler,
-) (*json.RawMessage, error) {
+) error {
 	var notification JSONRPCNotification
 	if err := json.Unmarshal(rawMessage, &notification); err != nil {
-		return nil, err
+		return err
 	}
 
 	if handler, ok := handlers[notification.Method]; ok {
@@ -457,138 +433,68 @@ func (t *streamableHTTPClientTransport) handleNotificationMessage(
 				formatJSONRPCMessage(notification), err)
 		}
 	}
-	return nil, nil
+	return nil
 }
 
-// Handle SSE response
+// handleSSEResponse reads the POST response and any notifications on that stream.
 func (t *streamableHTTPClientTransport) handleSSEResponse(
 	ctx context.Context,
 	httpResp *http.Response,
 	reqID interface{},
 	options *streamOptions,
-) (*json.RawMessage, error) {
-	reader := bufio.NewReader(httpResp.Body)
-	var rawResult *json.RawMessage
-	var resultReceived bool
-	var eventData []string
+	generation uint64,
+) (*rpcResponse, error) {
+	reader := newSSEEventReader(httpResp.Body)
 	modern := t.client != nil && t.client.usesStatelessProtocol()
-	firstLine, skipLF := true, false
-
-	// Merge notification handlers
-	handlers := make(map[string]NotificationHandler)
-
-	// Add global handlers first
-	t.handlersMutex.RLock()
-	for method, handler := range t.notificationHandlers {
-		handlers[method] = handler
-	}
-	t.handlersMutex.RUnlock()
-
-	// Add request-specific handlers (if any)
-	if options != nil && options.notificationHandlers != nil {
+	handlers := t.copyNotificationHandlers()
+	if options != nil {
 		for method, handler := range options.notificationHandlers {
 			handlers[method] = handler
 		}
 	}
 
+	var response *rpcResponse
 	for {
-		select {
-		case <-ctx.Done():
-			return rawResult, ctx.Err()
-		default:
-			// Read SSE event
-			var line string
-			var err error
-			if modern {
-				line, err = readStatelessSSELine(reader, &skipLF)
-				if firstLine {
-					line = strings.TrimPrefix(line, "\ufeff")
-					firstLine = false
-				}
-			} else {
-				line, err = reader.ReadString('\n')
+		if err := ctx.Err(); err != nil {
+			return response, err
+		}
+		event, err := reader.next()
+		if err == io.EOF {
+			if response != nil {
+				return response, nil
 			}
-			if err != nil {
-				if err == io.EOF {
-					if resultReceived {
-						return rawResult, nil
-					}
-					return nil, fmt.Errorf("connection closed but no final response received")
-				}
-				return nil, fmt.Errorf("failed to read SSE event: %w", err)
-			}
-
-			if modern {
-				// SSE data fields form one JSON message at the blank-line
-				// boundary; parsing each field separately breaks multiline JSON.
-				if strings.HasPrefix(line, "data:") {
-					value := strings.TrimPrefix(line, "data:")
-					eventData = append(eventData, strings.TrimPrefix(value, " "))
-				} else if line == "" && len(eventData) > 0 {
-					result, err := t.processEventData(strings.Join(eventData, "\n"), reqID, handlers)
-					eventData = nil
-					if err != nil || result != nil {
-						return result, err
-					}
-				}
-				// Stateless streams have no resumable event IDs.
-				continue
-			}
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue // Empty line is event delimiter
-			}
-
-			// Process event ID
-			if strings.HasPrefix(line, "id:") {
-				t.setLastEventID(strings.TrimSpace(strings.TrimPrefix(line, "id:")))
-				continue
-			}
-
-			// Process event data
-			if strings.HasPrefix(line, "data:") {
-				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-				result, err := t.processEventData(data, reqID, handlers)
-				if err != nil {
-					return nil, err
-				}
-				if result != nil {
-					rawResult = result
-					resultReceived = true
-					if len(handlers) == 0 {
-						return rawResult, nil
-					}
-				}
+			return nil, fmt.Errorf("connection closed but no final response received")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read SSE event: %w", err)
+		}
+		if !modern && event.id != nil {
+			t.recordLastEventID(ctx, generation, *event.id)
+		}
+		if event.data == "" {
+			continue
+		}
+		result, err := t.processEventData(event.data, reqID, handlers, modern)
+		if err != nil {
+			return nil, err
+		}
+		if result != nil {
+			response = result
+			if modern || len(handlers) == 0 {
+				return response, nil
 			}
 		}
 	}
 }
 
-// readStatelessSSELine recognizes LF, CRLF and CR without waiting for another
-// byte after CR. A following LF is consumed on the next call, even across reads.
-func readStatelessSSELine(reader *bufio.Reader, skipLF *bool) (string, error) {
-	var line strings.Builder
-	for {
-		b, err := reader.ReadByte()
-		if err != nil {
-			return line.String(), err
-		}
-		if *skipLF {
-			*skipLF = false
-			if b == '\n' {
-				continue
-			}
-		}
-		switch b {
-		case '\r':
-			*skipLF = true
-			return line.String(), nil
-		case '\n':
-			return line.String(), nil
-		default:
-			line.WriteByte(b)
-		}
+func (t *streamableHTTPClientTransport) copyNotificationHandlers() map[string]NotificationHandler {
+	t.handlersMutex.RLock()
+	defer t.handlersMutex.RUnlock()
+	handlers := make(map[string]NotificationHandler, len(t.notificationHandlers))
+	for method, handler := range t.notificationHandlers {
+		handlers[method] = handler
 	}
+	return handlers
 }
 
 // registerNotificationHandler registers a notification handler
@@ -612,6 +518,10 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 	if t.client != nil && t.client.usesStatelessProtocol() {
 		return fmt.Errorf("client notifications are not supported on stateless HTTP")
 	}
+	state := t.requestState()
+	if state.closed {
+		return ErrSessionExpired
+	}
 	// Serialize notification to JSON
 	notifBytes, err := json.Marshal(notification)
 	if err != nil {
@@ -630,8 +540,8 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 	// Set request headers - must accept both JSON and SSE responses per MCP specification.
 	httpReq.Header.Set(httputil.ContentTypeHeader, httputil.ContentTypeJSON)
 	httpReq.Header.Set(httputil.AcceptHeader, httputil.ContentTypeJSON+", "+httputil.ContentTypeSSE)
-	if sessionID := t.getSessionID(); sessionID != "" {
-		httpReq.Header.Set(httputil.SessionIDHeader, sessionID)
+	if state.id != "" {
+		httpReq.Header.Set(httputil.SessionIDHeader, state.id)
 	}
 
 	// Add custom headers
@@ -661,11 +571,6 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 	}
 	defer httpResp.Body.Close()
 
-	// Handle session ID
-	if sessionID := httpResp.Header.Get(httputil.SessionIDHeader); sessionID != "" {
-		t.setSessionID(sessionID)
-	}
-
 	// Check status code
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		return fmt.Errorf("%w: notification returned status %d", ErrHTTPRequestFailed, httpResp.StatusCode)
@@ -689,122 +594,98 @@ func (t *streamableHTTPClientTransport) sendResponse(ctx context.Context, resp *
 	return fmt.Errorf("client transport does not support sending responses")
 }
 
-// Close closes the transport connection
+// Close stops the GET stream. The session ID remains available for DELETE.
 func (t *streamableHTTPClientTransport) close() error {
-	// close GET SSE connection
-	t.getSSEConn.mutex.Lock()
-	if t.getSSEConn.active && t.getSSEConn.cancel != nil {
-		t.getSSEConn.cancel()
-		t.getSSEConn.active = false
-	}
-	t.getSSEConn.mutex.Unlock()
+	t.stateMutex.Lock()
+	t.session.closed = true
+	t.cancelGetSSELocked()
+	t.stateMutex.Unlock()
 
-	// Clear notification handlers
 	t.handlersMutex.Lock()
 	t.notificationHandlers = make(map[string]NotificationHandler)
 	t.handlersMutex.Unlock()
-
 	return nil
 }
 
-// GetSessionID gets the session ID
 func (t *streamableHTTPClientTransport) getSessionID() string {
-	t.stateMutex.RLock()
-	defer t.stateMutex.RUnlock()
-	return t.sessionID
+	return t.requestState().id
 }
 
-// SetSessionID sets the session ID
-func (t *streamableHTTPClientTransport) setSessionID(sessionID string) {
+func (t *streamableHTTPClientTransport) requestState() streamableSessionState {
+	t.stateMutex.RLock()
+	defer t.stateMutex.RUnlock()
+	return t.session
+}
+
+func (t *streamableHTTPClientTransport) acceptSession(generation uint64, sessionID string) bool {
 	t.stateMutex.Lock()
 	defer t.stateMutex.Unlock()
-	t.sessionID = sessionID
-}
-
-func (t *streamableHTTPClientTransport) requestState() (string, string, bool) {
-	t.stateMutex.RLock()
-	defer t.stateMutex.RUnlock()
-	return t.sessionID, t.lastEventID, t.isStateless
-}
-
-func (t *streamableHTTPClientTransport) getLastEventID() string {
-	t.stateMutex.RLock()
-	defer t.stateMutex.RUnlock()
-	return t.lastEventID
-}
-
-func (t *streamableHTTPClientTransport) setLastEventID(eventID string) {
-	t.stateMutex.Lock()
-	defer t.stateMutex.Unlock()
-	t.lastEventID = eventID
-}
-
-func (t *streamableHTTPClientTransport) setSSEEnabled(enabled bool) {
-	t.stateMutex.Lock()
-	defer t.stateMutex.Unlock()
-	t.enableGetSSE = enabled
-}
-
-func (t *streamableHTTPClientTransport) sseEnabled() bool {
-	t.stateMutex.RLock()
-	defer t.stateMutex.RUnlock()
-	return t.enableGetSSE
-}
-
-func (t *streamableHTTPClientTransport) setStateStateless(stateless bool) {
-	t.stateMutex.Lock()
-	defer t.stateMutex.Unlock()
-	t.isStateless = stateless
-}
-
-func (t *streamableHTTPClientTransport) stateStateless() bool {
-	t.stateMutex.RLock()
-	defer t.stateMutex.RUnlock()
-	return t.isStateless
-}
-
-// Establish GET SSE connection
-func (t *streamableHTTPClientTransport) establishGetSSE(parentCtx context.Context) {
-	// Get lock to ensure only one active connection
-	t.getSSEConn.mutex.Lock()
-	defer t.getSSEConn.mutex.Unlock()
-
-	// If there's already an active connection, cancel the old one
-	if t.getSSEConn.active && t.getSSEConn.cancel != nil {
-		t.getSSEConn.cancel()
+	if t.session.closed || t.session.generation != generation {
+		return false
 	}
+	// A retry can reuse an assigned ID even if the reply omits the header.
+	if sessionID == "" && t.session.id != "" {
+		return true
+	}
+	if sessionID != t.session.id {
+		t.session.lastEventID = ""
+	}
+	t.session.id = sessionID
+	t.session.stateless = sessionID == ""
+	return true
+}
 
-	// Create new context that inherits values from parent but not cancellation.
+func (t *streamableHTTPClientTransport) recordLastEventID(ctx context.Context, generation uint64, id string) {
+	t.stateMutex.Lock()
+	defer t.stateMutex.Unlock()
+	if !t.session.closed && t.session.generation == generation && ctx.Err() == nil {
+		t.session.lastEventID = id
+	}
+}
+
+// cancelGetSSELocked cancels the current connection. stateMutex must be held.
+func (t *streamableHTTPClientTransport) cancelGetSSELocked() {
+	if t.getSSEConn != nil {
+		t.getSSEConn.cancel()
+		t.getSSEConn = nil
+	}
+}
+
+// establishGetSSEConnection registers cancellation before starting the request.
+func (t *streamableHTTPClientTransport) establishGetSSEConnection(parentCtx context.Context) {
+	t.stateMutex.Lock()
+	if t.session.closed || !t.enableGetSSE || t.session.stateless || t.session.id == "" {
+		t.stateMutex.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(icontext.WithoutCancel(parentCtx))
-	t.getSSEConn.ctx = ctx
-	t.getSSEConn.cancel = cancel
+	conn := &getSSEClientConnection{ctx: ctx, cancel: cancel}
+	state := t.session
+	t.cancelGetSSELocked()
+	t.getSSEConn = conn
+	t.stateMutex.Unlock()
 
-	// Mark as active
-	t.getSSEConn.active = true
-
-	// Release lock and establish connection in a separate goroutine
 	go func() {
-		// Reset connection state when function exits
 		defer func() {
-			t.getSSEConn.mutex.Lock()
-			t.getSSEConn.active = false
-			t.getSSEConn.mutex.Unlock()
+			cancel()
+			t.stateMutex.Lock()
+			if t.getSSEConn == conn {
+				t.getSSEConn = nil
+			}
+			t.stateMutex.Unlock()
 		}()
-
-		// Try to establish GET SSE connection
-		if err := t.connectGetSSE(ctx); err != nil {
+		if err := t.connectGetSSE(conn.ctx, state); err != nil && conn.ctx.Err() == nil {
 			t.logger.Infof("GET SSE connection failed: %v", err)
 		}
 	}()
 }
 
-// Connect to GET SSE endpoint
-func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context) error {
-	// Check if there's a session ID
-	sessionID := t.getSessionID()
-	if sessionID == "" {
-		return fmt.Errorf("cannot establish GET SSE connection: session ID is empty")
+// Connect to GET SSE endpoint.
+func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context, state streamableSessionState) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	sessionID := state.id
 
 	// Build GET request
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.serverURL.String(), nil)
@@ -818,8 +699,8 @@ func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context) error
 	// Set necessary headers
 	req.Header.Set(httputil.AcceptHeader, httputil.ContentTypeSSE)
 	req.Header.Set(httputil.SessionIDHeader, sessionID)
-	if lastEventID := t.getLastEventID(); lastEventID != "" {
-		req.Header.Set(httputil.LastEventIDHeader, lastEventID)
+	if state.lastEventID != "" {
+		req.Header.Set(httputil.LastEventIDHeader, state.lastEventID)
 	}
 
 	// Add custom headers
@@ -836,6 +717,9 @@ func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context) error
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	t.logger.Debugf("Attempting to establish GET SSE connection, session ID: %s", sessionID)
 
 	// Send request
@@ -858,63 +742,36 @@ func (t *streamableHTTPClientTransport) connectGetSSE(ctx context.Context) error
 	// Handle response
 	t.logger.Debugf("GET SSE connection established, session ID: %s", sessionID)
 
-	// Handle SSE event stream
-	return t.handleGetSSEEvents(ctx, resp.Body)
+	return t.handleGetSSEEvents(ctx, resp.Body, state)
 }
 
-// Handle GET SSE event stream
-func (t *streamableHTTPClientTransport) handleGetSSEEvents(ctx context.Context, body io.ReadCloser) error {
-	scanner := bufio.NewScanner(body)
-	var eventID, eventData string
-
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			// Process SSE line
-			line := scanner.Text()
-
-			// Skip empty lines
-			if line == "" {
-				// Check if there's a complete event
-				if eventData != "" {
-					t.processSSEEvent(eventID, eventData)
-					eventID, eventData = "", ""
-				}
-				continue
-			}
-
-			// Parse SSE fields
-			if strings.HasPrefix(line, "id:") {
-				eventID = strings.TrimPrefix(line, "id:")
-				eventID = strings.TrimSpace(eventID)
-				t.setLastEventID(eventID)
-			} else if strings.HasPrefix(line, "data:") {
-				data := strings.TrimPrefix(line, "data:")
-				data = strings.TrimSpace(data)
-				eventData = data
-			}
+func (t *streamableHTTPClientTransport) handleGetSSEEvents(ctx context.Context, body io.Reader, state streamableSessionState) error {
+	reader := newSSEEventReader(body)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		event, err := reader.next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("failed to read SSE event stream: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if event.id != nil {
+			t.recordLastEventID(ctx, state.generation, *event.id)
+		}
+		if event.data != "" {
+			t.processSSEEvent(ctx, state.id, event.data)
 		}
 	}
-
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("failed to read SSE event stream: %w", err)
-	}
-
-	return nil
 }
 
-// Process SSE event.
-func (t *streamableHTTPClientTransport) processSSEEvent(eventID, eventData string) {
-	// Store the last event ID for connection recovery.
-	t.setLastEventID(eventID)
-
-	// Skip empty events.
-	if eventData == "" {
-		return
-	}
-
+// Process an event received on the independent GET stream.
+func (t *streamableHTTPClientTransport) processSSEEvent(ctx context.Context, sessionID, eventData string) {
 	// Parse the event data as JSON.
 	var rawMsg json.RawMessage
 	if err := json.Unmarshal([]byte(eventData), &rawMsg); err != nil {
@@ -941,14 +798,11 @@ func (t *streamableHTTPClientTransport) processSSEEvent(eventID, eventData strin
 
 		// Get notification handlers.
 		t.handlersMutex.RLock()
-		handlers := make(map[string]NotificationHandler, len(t.notificationHandlers))
-		for method, handler := range t.notificationHandlers {
-			handlers[method] = handler
-		}
+		handler, ok := t.notificationHandlers[notification.Method]
 		t.handlersMutex.RUnlock()
 
 		// Handle notification.
-		if handler, ok := handlers[notification.Method]; ok {
+		if ok {
 			if err := handler(&notification); err != nil {
 				t.logger.Errorf("Failed to handle notification: %v", err)
 			}
@@ -964,26 +818,27 @@ func (t *streamableHTTPClientTransport) processSSEEvent(eventID, eventData strin
 		}
 
 		// Handle server-to-client request.
-		t.handleIncomingRequest(&request)
+		t.handleIncomingRequest(ctx, sessionID, &request)
 	default:
 		t.logger.Debugf("Received unexpected message type via SSE: %s", msgType)
 	}
 }
 
 // handleIncomingRequest handles JSON-RPC requests from the server.
-func (t *streamableHTTPClientTransport) handleIncomingRequest(request *JSONRPCRequest) {
+func (t *streamableHTTPClientTransport) handleIncomingRequest(ctx context.Context, sessionID string, request *JSONRPCRequest) {
 	// Handle different types of requests.
 	switch request.Method {
 	case MethodRootsList:
-		t.handleRootsListRequest(request)
+		t.handleRootsListRequest(ctx, sessionID, request)
 	default:
 		// Send method not found error.
-		t.sendErrorResponse(request, ErrCodeMethodNotFound, fmt.Sprintf("Method not found: %s", request.Method))
+		t.sendResponseToServer(ctx, sessionID, newJSONRPCErrorResponse(request.ID, ErrCodeMethodNotFound,
+			fmt.Sprintf("Method not found: %s", request.Method), nil))
 	}
 }
 
 // handleRootsListRequest handles roots/list requests from the server.
-func (t *streamableHTTPClientTransport) handleRootsListRequest(request *JSONRPCRequest) {
+func (t *streamableHTTPClientTransport) handleRootsListRequest(ctx context.Context, sessionID string, request *JSONRPCRequest) {
 	// Get roots from the client if it has a reference.
 	var roots []Root
 	if t.client != nil {
@@ -1011,24 +866,21 @@ func (t *streamableHTTPClientTransport) handleRootsListRequest(request *JSONRPCR
 	}
 
 	// Send response through HTTP POST.
-	t.sendResponseToServer(response)
+	t.sendResponseToServer(ctx, sessionID, response)
 }
 
-// sendErrorResponse sends an error response to the server.
-func (t *streamableHTTPClientTransport) sendErrorResponse(request *JSONRPCRequest, code int, message string) {
-	errorResp := newJSONRPCErrorResponse(request.ID, code, message, nil)
-	t.sendResponseToServer(errorResp)
-}
-
-// sendResponseToServer sends a response back to the server via HTTP POST.
-func (t *streamableHTTPClientTransport) sendResponseToServer(response interface{}) {
+// sendResponseToServer sends a response through the session that made the request.
+func (t *streamableHTTPClientTransport) sendResponseToServer(parentCtx context.Context, sessionID string, response interface{}) {
+	if parentCtx.Err() != nil {
+		return
+	}
 	respBytes, err := json.Marshal(response)
 	if err != nil {
 		t.logger.Errorf("Error marshaling response: %v", err)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.serverURL.String(), bytes.NewReader(respBytes))
@@ -1037,7 +889,10 @@ func (t *streamableHTTPClientTransport) sendResponseToServer(response interface{
 		return
 	}
 
-	httpReq.Header.Set("Content-Type", "application/json")
+	if len(t.path) != 0 {
+		httpReq.URL.Path = t.path
+	}
+	httpReq.Header.Set(httputil.ContentTypeHeader, httputil.ContentTypeJSON)
 
 	// Add custom headers
 	for key, values := range t.httpHeaders {
@@ -1046,10 +901,7 @@ func (t *streamableHTTPClientTransport) sendResponseToServer(response interface{
 		}
 	}
 
-	// Add session ID if available
-	if sessionID := t.getSessionID(); sessionID != "" {
-		httpReq.Header.Set(httputil.SessionIDHeader, sessionID) // Use correct MCP protocol header: Mcp-Session-Id.
-	}
+	httpReq.Header.Set(httputil.SessionIDHeader, sessionID)
 
 	var resp *http.Response
 	resp, err = t.httpReqHandler.Handle(ctx, t.httpClient, httpReq) // Always use httpReqHandler as there's always a default value.
@@ -1071,9 +923,61 @@ func (t *streamableHTTPClientTransport) sendResponseToServer(response interface{
 	}
 }
 
-// terminateSession terminates the session
+// terminateSession retires the local state only after the server accepts DELETE.
 func (t *streamableHTTPClientTransport) terminateSession(ctx context.Context) error {
-	// Create HTTP DELETE request
+	state := t.requestState()
+	if state.id == "" {
+		return fmt.Errorf("no active session")
+	}
+	if err := t.deleteSession(ctx, state.id); err != nil {
+		return err
+	}
+
+	t.stateMutex.Lock()
+	defer t.stateMutex.Unlock()
+	if t.session.generation == state.generation && t.session.id == state.id {
+		t.session.id = ""
+		t.session.lastEventID = ""
+		t.session.generation++
+		t.cancelGetSSELocked()
+	}
+	return nil
+}
+
+// detachSession removes a failed handshake's session before a caller can retry.
+func (t *streamableHTTPClientTransport) detachSession() string {
+	t.stateMutex.Lock()
+	defer t.stateMutex.Unlock()
+	id := t.session.id
+	t.session.id, t.session.lastEventID = "", ""
+	t.session.generation++
+	t.cancelGetSSELocked()
+	return id
+}
+
+// cleanupInitializationSession attempts DELETE once with the original request
+// values. The caller waits only while its initialization context is live.
+func (t *streamableHTTPClientTransport) cleanupInitializationSession(ctx context.Context, id string) error {
+	cleanupCtx, cancel := context.WithTimeout(icontext.WithoutCancel(ctx), 5*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		defer cancel()
+		err := t.deleteSession(cleanupCtx, id)
+		if err != nil {
+			err = fmt.Errorf("terminate failed MCP initialization session: %w", err)
+			t.logger.Warnf("%v", err)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func (t *streamableHTTPClientTransport) deleteSession(ctx context.Context, sessionID string) error {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, t.serverURL.String(), nil)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrHTTPRequestCreation, err)
@@ -1081,22 +985,12 @@ func (t *streamableHTTPClientTransport) terminateSession(ctx context.Context) er
 	if len(t.path) != 0 {
 		httpReq.URL.Path = t.path
 	}
-
-	// Set session ID header
-	sessionID := t.getSessionID()
-	if sessionID != "" {
-		httpReq.Header.Set(httputil.SessionIDHeader, sessionID)
-	} else {
-		return fmt.Errorf("no active session")
-	}
-
-	// Add custom headers
 	for key, values := range t.httpHeaders {
 		for _, value := range values {
 			httpReq.Header.Add(key, value)
 		}
 	}
-
+	httpReq.Header.Set(httputil.SessionIDHeader, sessionID)
 	if t.client != nil {
 		if err := t.client.applyHTTPBeforeRequest(ctx, httpReq); err != nil {
 			return fmt.Errorf("HTTP before-request failed: %w", err)
@@ -1108,51 +1002,24 @@ func (t *streamableHTTPClientTransport) terminateSession(ctx context.Context) er
 	}
 	defer httpResp.Body.Close()
 
-	// Check status code
-	if httpResp.StatusCode == http.StatusMethodNotAllowed {
+	switch httpResp.StatusCode {
+	case http.StatusOK, http.StatusNoContent:
+		return nil
+	case http.StatusMethodNotAllowed:
 		return fmt.Errorf("server does not support client session termination")
-	} else if httpResp.StatusCode != http.StatusOK {
+	default:
 		return fmt.Errorf("session termination failed, status code: %d", httpResp.StatusCode)
 	}
-
-	// Session successfully terminated, clear session ID
-	t.setSessionID("")
-
-	return nil
 }
 
-// isStatelessMode returns whether the client is in stateless mode
-//
-// The client automatically detects if the server is in stateless mode: when no session ID
-// is provided in the initialize response, the client automatically sets itself to stateless
-// mode and disables GET SSE connections.
-//
-// If it returns true, the client is currently running in stateless mode and will not include
-// a session ID in requests or attempt to establish GET SSE connections.
+// isStatelessMode reports whether the protocol or handshake is stateless.
 func (t *streamableHTTPClientTransport) isStatelessMode() bool {
-	return t.stateStateless() || (t.client != nil && t.client.usesStatelessProtocol())
+	return t.requestState().stateless || (t.client != nil && t.client.usesStatelessProtocol())
 }
 
-// sendRequestWithStream sends a request with streaming options
+// sendRequestWithStream sends a request with streaming options.
 func (t *streamableHTTPClientTransport) sendRequestWithStream(
-	ctx context.Context,
-	req *JSONRPCRequest,
-	options *streamOptions,
-) (*json.RawMessage, error) {
-	return t.send(ctx, req, options)
-}
-
-// establishGetSSEConnection attempts to establish a GET SSE connection if enabled
-func (t *streamableHTTPClientTransport) establishGetSSEConnection(ctx context.Context) {
-	if !t.sseEnabled() {
-		t.logger.Debug("GET SSE is not enabled, will not establish GET SSE connection")
-		return
-	}
-
-	if t.getSessionID() == "" {
-		t.logger.Debug("Session ID is empty, cannot establish GET SSE connection")
-		return
-	}
-
-	t.establishGetSSE(ctx)
+	ctx context.Context, req *JSONRPCRequest, options *streamOptions,
+) (*rpcResponse, error) {
+	return t.send(ctx, req, options, t.requestState().generation)
 }

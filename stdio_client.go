@@ -146,7 +146,7 @@ func (c *StdioClient) Initialize(ctx context.Context, req *InitializeRequest) (*
 	}
 
 	// Send request
-	rawResp, err := c.transport.sendRequest(ctx, jsonReq)
+	response, err := c.transport.sendRequest(ctx, jsonReq)
 	if err != nil {
 		c.setState(StateDisconnected)
 		return nil, fmt.Errorf("initialization failed: %w", err)
@@ -155,20 +155,13 @@ func (c *StdioClient) Initialize(ctx context.Context, req *InitializeRequest) (*
 	// Update state
 	c.setState(StateConnected)
 
-	// Check for error response
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			c.setState(StateDisconnected)
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
+	if err := response.responseError("initialization"); err != nil {
 		c.setState(StateDisconnected)
-		return nil, fmt.Errorf("initialization error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+		return nil, err
 	}
 
 	// Parse response
-	initResult, err := parseInitializeResultFromJSON(rawResp)
+	initResult, err := parseInitializeResultFromJSON(&response.Result)
 	if err != nil {
 		c.setState(StateDisconnected)
 		return nil, fmt.Errorf("failed to parse initialization response: %w", err)
@@ -233,21 +226,16 @@ func (c *StdioClient) ListTools(ctx context.Context, req *ListToolsRequest) (*Li
 		Params: req.Params,
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, jsonReq)
+	response, err := c.transport.sendRequest(ctx, jsonReq)
 	if err != nil {
 		return nil, fmt.Errorf("list tools request failed: %w", err)
 	}
 
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("list tools error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("list tools"); err != nil {
+		return nil, err
 	}
 
-	return parseListToolsResultFromJSON(rawResp)
+	return parseListToolsResultFromJSON(&response.Result)
 }
 
 // CallTool calls a specific tool.
@@ -266,21 +254,16 @@ func (c *StdioClient) CallTool(ctx context.Context, req *CallToolRequest) (*Call
 	}
 	jsonReq := newJSONRPCRequest(requestID, MethodToolsCall, params)
 
-	rawResp, err := c.transport.sendRequest(ctx, jsonReq)
+	response, err := c.transport.sendRequest(ctx, jsonReq)
 	if err != nil {
 		return nil, fmt.Errorf("call tool request failed: %w", err)
 	}
 
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("call tool error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("call tool"); err != nil {
+		return nil, err
 	}
 
-	return parseCallToolResult(rawResp)
+	return parseCallToolResult(&response.Result)
 }
 
 // ListPrompts lists available prompts.
@@ -299,21 +282,16 @@ func (c *StdioClient) ListPrompts(ctx context.Context, req *ListPromptsRequest) 
 		Params: req.Params,
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, jsonReq)
+	response, err := c.transport.sendRequest(ctx, jsonReq)
 	if err != nil {
 		return nil, fmt.Errorf("list prompts request failed: %w", err)
 	}
 
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("list prompts error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("list prompts"); err != nil {
+		return nil, err
 	}
 
-	return parseListPromptsResultFromJSON(rawResp)
+	return parseListPromptsResultFromJSON(&response.Result)
 }
 
 // GetPrompt gets a specific prompt.
@@ -328,21 +306,16 @@ func (c *StdioClient) GetPrompt(ctx context.Context, req *GetPromptRequest) (*Ge
 		"arguments": req.Params.Arguments,
 	})
 
-	rawResp, err := c.transport.sendRequest(ctx, jsonReq)
+	response, err := c.transport.sendRequest(ctx, jsonReq)
 	if err != nil {
 		return nil, fmt.Errorf("get prompt request failed: %w", err)
 	}
 
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("get prompt error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("get prompt"); err != nil {
+		return nil, err
 	}
 
-	return parseGetPromptResultFromJSON(rawResp)
+	return parseGetPromptResultFromJSON(&response.Result)
 }
 
 // ListResources lists available resources.
@@ -361,21 +334,16 @@ func (c *StdioClient) ListResources(ctx context.Context, req *ListResourcesReque
 		Params: req.Params,
 	}
 
-	rawResp, err := c.transport.sendRequest(ctx, jsonReq)
+	response, err := c.transport.sendRequest(ctx, jsonReq)
 	if err != nil {
 		return nil, fmt.Errorf("list resources request failed: %w", err)
 	}
 
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("list resources error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("list resources"); err != nil {
+		return nil, err
 	}
 
-	return parseListResourcesResultFromJSON(rawResp)
+	return parseListResourcesResultFromJSON(&response.Result)
 }
 
 // ReadResource reads a specific resource.
@@ -390,21 +358,16 @@ func (c *StdioClient) ReadResource(ctx context.Context, req *ReadResourceRequest
 		"arguments": req.Params.Arguments,
 	})
 
-	rawResp, err := c.transport.sendRequest(ctx, jsonReq)
+	response, err := c.transport.sendRequest(ctx, jsonReq)
 	if err != nil {
 		return nil, fmt.Errorf("read resource request failed: %w", err)
 	}
 
-	if isErrorResponse(rawResp) {
-		errResp, err := parseRawMessageToError(rawResp)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse error response: %w", err)
-		}
-		return nil, fmt.Errorf("read resource error: %s (code: %d)",
-			errResp.Error.Message, errResp.Error.Code)
+	if err := response.responseError("read resource"); err != nil {
+		return nil, err
 	}
 
-	return parseReadResourceResultFromJSON(rawResp)
+	return parseReadResourceResultFromJSON(&response.Result)
 }
 
 // RegisterNotificationHandler registers a notification handler.

@@ -280,9 +280,3 @@ func (h *mcpHandler) handleNotification(ctx context.Context, notification *JSONR
 		return nil
 	}
 }
-
-// onSessionTerminated implements the sessionEventNotifier interface's OnSessionTerminated method
-func (h *mcpHandler) onSessionTerminated(sessionID string) {
-	// Notify lifecycle manager that session has terminated
-	h.lifecycleManager.onSessionTerminated(sessionID)
-}

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -93,7 +94,7 @@ func TestNewClient(t *testing.T) {
 	assert.Equal(t, "Test-Client", client.clientInfo.Name)
 	assert.Equal(t, "1.0.0", client.clientInfo.Version)
 	assert.Equal(t, ProtocolVersion_2025_03_26, client.protocolVersion) // Update to current default version.
-	assert.False(t, client.initialized)
+	assert.Equal(t, StateDisconnected, client.GetState())
 }
 
 func TestClient_WithProtocolVersion(t *testing.T) {
@@ -139,7 +140,7 @@ func TestClient_Initialize(t *testing.T) {
 	assert.NotNil(t, resp.Capabilities)
 
 	// Verify client state
-	assert.True(t, client.initialized)
+	assert.Equal(t, StateInitialized, client.GetState())
 	assert.NotEmpty(t, client.GetSessionID())
 }
 
@@ -479,7 +480,7 @@ func TestInitializeCleansUpOnNotificationFailure(t *testing.T) {
 			if mode == "cleanup error" {
 				require.Zero(t, deletes.Load())
 			} else {
-				require.EqualValues(t, 1, deletes.Load())
+				require.Eventually(t, func() bool { return deletes.Load() == 1 }, time.Second, time.Millisecond)
 			}
 			require.Empty(t, client.GetSessionID())
 			require.Equal(t, StateDisconnected, client.GetState())
@@ -488,7 +489,7 @@ func TestInitializeCleansUpOnNotificationFailure(t *testing.T) {
 }
 
 func TestClientListToolsRawPreservesWireJSON(t *testing.T) {
-	const tool = `{"name":"sample","inputSchema":{"type":"object","properties":{"value":{"exclusiveMinimum":9007199254740993},"values":{"type":"array","items":false}}},"outputSchema":{"type":"object","properties":{"value":{"exclusiveMaximum":7}}}}`
+	const tool = `{"name":"sample","inputSchema":{"type":"object","properties":{"value":{"exclusiveMinimum":9007199254740993,"maximum":1e309},"values":{"type":"array","items":false}}},"outputSchema":{"type":"object","properties":{"value":{"exclusiveMaximum":7}}}}`
 	cases := []struct {
 		name    string
 		postSSE bool
@@ -510,7 +511,7 @@ func TestClientListToolsRawPreservesWireJSON(t *testing.T) {
 					for {
 						select {
 						case event := <-events:
-							_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", event)
+							_, _ = fmt.Fprint(w, event)
 							flusher.Flush()
 						case <-r.Context().Done():
 							return
@@ -540,23 +541,29 @@ func TestClientListToolsRawPreservesWireJSON(t *testing.T) {
 					if call.Params.Cursor == "next" {
 						result = `{"tools":[]}`
 					} else {
-						result = `{"tools":[` + tool + `],"nextCursor":"next"}`
+						// A result may include extension fields with the same names as the envelope.
+						result = `{"tools":[` + tool + `],"nextCursor":"next","jsonrpc":"2.0","error":{"code":7,"message":"catalog metadata"}}`
 					}
 				default:
 					http.Error(w, "unexpected method", http.StatusBadRequest)
 					return
 				}
 				response := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, call.ID, result)
+				if call.Params.Cursor == "rpc-error" {
+					response = fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"invalid cursor","data":{"limit":1e309}}}`, call.ID)
+				}
+				frame := "event: message\r\ndata: " +
+					strings.ReplaceAll(strings.Replace(response, ",", ",\n", 1), "\n", "\r\ndata: ") + "\r\n\r\n"
 				switch {
 				case test.legacy:
 					w.WriteHeader(http.StatusAccepted)
 					select {
-					case events <- response:
+					case events <- frame:
 					case <-r.Context().Done():
 					}
 				case test.postSSE:
 					w.Header().Set("Content-Type", "text/event-stream")
-					_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", response)
+					_, _ = fmt.Fprint(w, frame)
 				default:
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = fmt.Fprint(w, response)
@@ -591,6 +598,9 @@ func TestClientListToolsRawPreservesWireJSON(t *testing.T) {
 			raw, err = client.ListToolsRaw(ctx, request)
 			require.NoError(t, err)
 			require.JSONEq(t, `{"tools":[]}`, string(raw))
+			request.Params.Cursor = "rpc-error"
+			_, err = client.ListToolsRaw(ctx, request)
+			require.ErrorContains(t, err, "invalid cursor (code: -32602)")
 		})
 	}
 }

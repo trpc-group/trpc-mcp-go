@@ -8,7 +8,6 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -107,7 +106,7 @@ type transport interface {
 	start(ctx context.Context) error
 
 	// Send a request and wait for a response
-	sendRequest(ctx context.Context, req *JSONRPCRequest) (*json.RawMessage, error)
+	sendRequest(ctx context.Context, req *JSONRPCRequest) (*rpcResponse, error)
 
 	// Send a notification (no response expected)
 	sendNotification(ctx context.Context, notification *JSONRPCNotification) error
@@ -128,9 +127,6 @@ type httpTransport interface {
 
 	// Get the session ID
 	getSessionID() string
-
-	// Set the session ID
-	setSessionID(sessionID string)
 
 	// Terminate the session
 	terminateSession(ctx context.Context) error
