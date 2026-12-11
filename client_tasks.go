@@ -318,9 +318,14 @@ func (c *Client) taskAction(ctx context.Context, method, id string, params map[s
 	return nil
 }
 func (c *Client) taskRequest(ctx context.Context, method string, params map[string]interface{}) (*json.RawMessage, error) {
+	var status rpcHTTPStatus
+	if c.usesStatelessProtocol() {
+		ctx = context.WithValue(ctx, rpcHTTPStatusKey{}, &status)
+	}
 	response, err := c.transport.sendRequest(ctx, newJSONRPCRequest(c.requestID.Add(1), method, params))
 	if err != nil {
-		if ctx.Err() != nil {
+		var httpErr *HTTPStatusError
+		if ctx.Err() != nil && !errors.As(err, &httpErr) {
 			return nil, ctx.Err()
 		}
 		return nil, err
@@ -330,7 +335,7 @@ func (c *Client) taskRequest(ctx context.Context, method string, params map[stri
 		if err := json.Unmarshal(response.Error, &rpcErr); err != nil {
 			return nil, err
 		}
-		return nil, &rpcErr
+		return nil, status.wrap(method, &rpcErr)
 	}
 	return &response.Result, nil
 }

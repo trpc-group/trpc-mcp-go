@@ -259,7 +259,7 @@ func (c *StdioClient) CallTool(ctx context.Context, req *CallToolRequest) (*Call
 		return nil, fmt.Errorf("call tool request failed: %w", err)
 	}
 
-	if err := response.responseError("call tool"); err != nil {
+	if err := response.toolCallError("call tool error"); err != nil {
 		return nil, err
 	}
 
