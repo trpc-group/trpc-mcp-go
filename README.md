@@ -55,6 +55,13 @@ trpc-mcp-go supports three transport mechanisms for different deployment scenari
 
 See [Tasks client scope, usage and validation](TASKS.md) for the opt-in SEP-2663 client and explicit stateless HTTP discovery.
 
+## Observe HTTP requests
+
+When using `WithHTTPReqHandler`, call `RPCMethodFromContext(ctx)` to identify an
+outbound MCP request or notification. This works with Streamable HTTP and legacy
+SSE. A transport wrapper can read the same value from `req.Context()` and check
+`req.Method` to track POST attempts through redirects without reading the body.
+
 ## Inspect tool call errors
 
 Use `errors.As` with the error returned by `CallTool` to read the HTTP status

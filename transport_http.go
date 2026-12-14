@@ -16,11 +16,23 @@ import (
 )
 
 // HTTPReqHandler is a custom HTTP request handler interface.
+// RPCMethodFromContext identifies the JSON-RPC method when one is available.
 // Implementations must honor context cancellation and must not reconstruct or
 // retry a body-bearing request whose GetBody is nil. The SDK clears GetBody for
 // non-replayable task submissions and mutations, including after request hooks.
 type HTTPReqHandler interface {
 	Handle(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error)
+}
+
+type rpcMethodContextKey struct{}
+
+// RPCMethodFromContext returns the JSON-RPC method for an outbound MCP request
+// or notification sent by either HTTP transport. The method is available on the
+// context passed to HTTPReqHandler and on the HTTP request itself. It returns
+// an empty string when the context carries no method.
+func RPCMethodFromContext(ctx context.Context) string {
+	method, _ := ctx.Value(rpcMethodContextKey{}).(string)
+	return method
 }
 
 // HTTPReqHandlerOption defines options for HTTP request handler.

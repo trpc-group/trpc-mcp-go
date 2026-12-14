@@ -577,7 +577,8 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 	}()
 
 	// Send the HTTP request.
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint.String(), bytes.NewReader(reqBytes))
+	requestCtx := context.WithValue(ctx, rpcMethodContextKey{}, req.Method)
+	httpReq, err := http.NewRequestWithContext(requestCtx, http.MethodPost, t.endpoint.String(), bytes.NewReader(reqBytes))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrHTTPRequestCreation, err)
 	}
@@ -604,7 +605,7 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 		// Disable net/http body replay as well as the SDK retry loop.
 		httpReq.GetBody = nil
 	}
-	resp, err := t.httpReqHandler.Handle(ctx, t.httpClient, httpReq)
+	resp, err := t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
@@ -662,7 +663,8 @@ func (t *sseClientTransport) sendNotification(ctx context.Context, notification 
 	}
 
 	// Create HTTP request.
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint.String(), bytes.NewReader(notificationBytes))
+	requestCtx := context.WithValue(ctx, rpcMethodContextKey{}, notification.Method)
+	httpReq, err := http.NewRequestWithContext(requestCtx, http.MethodPost, t.endpoint.String(), bytes.NewReader(notificationBytes))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrHTTPRequestCreation, err)
 	}
@@ -685,7 +687,7 @@ func (t *sseClientTransport) sendNotification(ctx context.Context, notification 
 	}
 
 	// Send the request.
-	resp, err := t.httpReqHandler.Handle(ctx, t.httpClient, httpReq)
+	resp, err := t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}

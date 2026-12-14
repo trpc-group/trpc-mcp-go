@@ -64,7 +64,16 @@ func TestCallToolStreamableHTTPErrors(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			options := []ClientOption{WithClientGetSSEEnabled(false)}
+			var methods []string
+			options := []ClientOption{
+				WithClientGetSSEEnabled(false),
+				WithHTTPReqHandler(toolTestHTTPHandler(func(ctx context.Context, c *http.Client, req *http.Request) (*http.Response, error) {
+					method := RPCMethodFromContext(ctx)
+					require.Equal(t, method, RPCMethodFromContext(req.Context()))
+					methods = append(methods, method)
+					return c.Do(req.WithContext(ctx))
+				})),
+			}
 			if tc.retry {
 				options = append(options, WithRetry(smallHTTPStatusRetry()))
 			}
@@ -93,6 +102,11 @@ func TestCallToolStreamableHTTPErrors(t *testing.T) {
 				wantCalls++
 			}
 			require.Equal(t, wantCalls, calls.Load())
+			wantMethods := []string{MethodInitialize, "notifications/initialized"}
+			for i := int32(0); i < wantCalls; i++ {
+				wantMethods = append(wantMethods, MethodToolsCall)
+			}
+			require.Equal(t, wantMethods, methods)
 		})
 	}
 }
@@ -277,15 +291,22 @@ func checkCallToolLegacySSEHTTPStatus(t *testing.T, cancelBody, withTasks bool) 
 	defer cancel()
 	callCtx, cancelCall := context.WithCancel(ctx)
 	defer cancelCall()
-	options := []ClientOption{WithRetry(smallHTTPStatusRetry()), WithTasks(withTasks)}
-	if cancelBody {
-		options = append(options, WithHTTPReqHandler(toolTestHTTPHandler(func(ctx context.Context, c *http.Client, req *http.Request) (*http.Response, error) {
+	var methods []string
+	options := []ClientOption{
+		WithRetry(smallHTTPStatusRetry()), WithTasks(withTasks),
+		WithHTTPReqHandler(toolTestHTTPHandler(func(ctx context.Context, c *http.Client, req *http.Request) (*http.Response, error) {
+			method := RPCMethodFromContext(ctx)
+			require.Equal(t, method, RPCMethodFromContext(req.Context()))
+			methods = append(methods, method)
+			if withTasks && method == MethodToolsCall {
+				require.Nil(t, req.GetBody)
+			}
 			resp, err := c.Do(req.WithContext(ctx))
-			if err == nil && resp.StatusCode == http.StatusServiceUnavailable {
+			if cancelBody && err == nil && resp.StatusCode == http.StatusServiceUnavailable {
 				cancelCall()
 			}
 			return resp, err
-		})))
+		})),
 	}
 	c, err := NewSSEClient(server.URL, Implementation{Name: "test", Version: "1"}, options...)
 	require.NoError(t, err)
@@ -295,6 +316,11 @@ func checkCallToolLegacySSEHTTPStatus(t *testing.T, cancelBody, withTasks bool) 
 	_, err = c.CallTool(callCtx, taskToolRequest())
 	require.ErrorIs(t, err, ErrHTTPRequestFailed)
 	requireHTTPStatus(t, err, MethodToolsCall, http.StatusServiceUnavailable)
+	wantMethods := []string{"", MethodInitialize, "notifications/initialized", MethodToolsCall}
+	if !cancelBody {
+		wantMethods = append(wantMethods, MethodToolsCall)
+	}
+	require.Equal(t, wantMethods, methods)
 	if withTasks {
 		var taskErr *TaskError
 		require.ErrorAs(t, err, &taskErr)
