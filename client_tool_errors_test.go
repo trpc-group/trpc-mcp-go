@@ -7,9 +7,12 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -107,6 +110,93 @@ func TestCallToolStreamableHTTPErrors(t *testing.T) {
 				wantMethods = append(wantMethods, MethodToolsCall)
 			}
 			require.Equal(t, wantMethods, methods)
+		})
+	}
+}
+
+func TestTaskErrorsRetainHTTPRPCAndCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		method, protocol, taskID string
+		status                   int
+		rpcError                 bool
+	}{
+		{MethodToolsCall, ProtocolVersion_2025_03_26, "", http.StatusServiceUnavailable, false},
+		{"tasks/get", ProtocolVersion_2025_03_26, "task-1", http.StatusServiceUnavailable, false},
+		{"tasks/get", ProtocolVersion_2026_07_28, "task-1", http.StatusForbidden, true},
+		{"tasks/get", ProtocolVersion_2025_03_26, "task-1", http.StatusOK, true},
+		{MethodToolsList, ProtocolVersion_2026_07_28, "", http.StatusForbidden, true},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/%d", tc.method, tc.protocol, tc.status), func(t *testing.T) {
+			cause := errors.New("caller stopped waiting for the tool")
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			var methods []string
+			handler := toolTestHTTPHandler(func(_ context.Context, _ *http.Client, req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				var rpc JSONRPCRequest
+				require.NoError(t, json.NewDecoder(req.Body).Decode(&rpc))
+				methods = append(methods, rpc.Method)
+				require.Equal(t, rpc.Method, RPCMethodFromContext(req.Context()))
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}
+				resp.Header.Set("Content-Type", "application/json")
+				var payload interface{}
+				switch rpc.Method {
+				case tc.method:
+					cancel(cause)
+					resp.StatusCode = tc.status
+					if !tc.rpcError {
+						return resp, nil
+					}
+					payload = newJSONRPCErrorResponse(rpc.ID, ErrCodeInvalidParams, "invalid params", nil)
+				case MethodToolsCall:
+					require.Nil(t, req.GetBody, "a task submission must never be replayed")
+					payload = newJSONRPCResponse(rpc.ID, taskHandle())
+				case MethodToolsList:
+					payload = newJSONRPCResponse(rpc.ID, map[string]interface{}{
+						"resultType": "complete",
+						"tools": []interface{}{map[string]interface{}{
+							"name": taskToolRequest().Params.Name, "inputSchema": map[string]string{"type": "object"},
+						}},
+					})
+				default:
+					t.Fatalf("unexpected request %s", rpc.Method)
+				}
+				body, err := json.Marshal(payload)
+				require.NoError(t, err)
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+				return resp, nil
+			})
+			client, err := NewClient("http://unused.test", Implementation{Name: "test", Version: "1"},
+				WithTasks(true), WithProtocolVersion(tc.protocol), WithClientGetSSEEnabled(false),
+				WithRetry(smallHTTPStatusRetry()), WithHTTPReqHandler(handler))
+			require.NoError(t, err)
+			client.setState(StateInitialized)
+			client.openTaskCalls()
+			_, err = client.CallTool(ctx, taskToolRequest())
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorIs(t, err, cause)
+			if tc.status != http.StatusOK {
+				requireHTTPStatus(t, err, tc.method, tc.status)
+			}
+			expectedMethods := []string{tc.method}
+			if tc.taskID != "" {
+				expectedMethods = []string{MethodToolsCall, tc.method}
+				if tc.protocol == ProtocolVersion_2026_07_28 {
+					expectedMethods = append([]string{MethodToolsList}, expectedMethods...)
+				}
+			}
+			require.Equal(t, expectedMethods, methods)
+			if tc.method != MethodToolsList {
+				var taskErr *TaskError
+				require.ErrorAs(t, err, &taskErr)
+				require.Equal(t, tc.taskID, taskErr.TaskID())
+				require.False(t, taskErr.ToolCallReplaySafe())
+				if tc.rpcError {
+					var rpcErr *TaskRPCError
+					require.ErrorAs(t, err, &rpcErr)
+					require.Equal(t, ErrCodeInvalidParams, rpcErr.Code)
+				}
+			}
 		})
 	}
 }

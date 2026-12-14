@@ -51,7 +51,7 @@ func (c *Client) taskCallsOpen() bool {
 
 func (c *Client) beginTaskCall(ctx context.Context) (context.Context, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, taskRequestError(ctx, err)
 	}
 	c.taskCallsMu.Lock()
 	defer c.taskCallsMu.Unlock()
@@ -219,7 +219,7 @@ func (c *Client) pollToolTask(ctx context.Context, id string, interval *int64) (
 			return nil, &TaskError{ID: id, Cause: err}
 		}
 		fail := func(err error) (*CallToolResult, error) {
-			return nil, &TaskError{ID: id, Status: state.Status, InputRequests: state.Inputs, Cause: err}
+			return nil, &TaskError{ID: id, Status: state.Status, InputRequests: state.Inputs, Cause: taskRequestError(ctx, err)}
 		}
 		if state.ID != id || state.ResultType != "complete" {
 			return fail(errors.New("invalid task response identity or resultType"))
@@ -263,7 +263,7 @@ func taskPollDelay(ms *int64) time.Duration {
 }
 func waitTask(ctx context.Context, delay time.Duration) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return taskRequestError(ctx, err)
 	}
 	if delay == 0 {
 		return nil
@@ -272,7 +272,7 @@ func waitTask(ctx context.Context, delay time.Duration) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return taskRequestError(ctx, ctx.Err())
 	case <-timer.C:
 		return nil
 	}
@@ -325,19 +325,19 @@ func (c *Client) taskRequest(ctx context.Context, method string, params map[stri
 	if len(response.Error) != 0 {
 		var rpcErr TaskRPCError
 		if err := json.Unmarshal(response.Error, &rpcErr); err != nil {
-			return nil, response.httpStatus.wrap(err)
+			return nil, taskRequestError(ctx, response.httpStatus.wrap(err))
 		}
-		return nil, response.httpStatus.wrap(&rpcErr)
+		return nil, taskRequestError(ctx, response.httpStatus.wrap(&rpcErr))
 	}
 	return &response.Result, nil
 }
 
 func taskRequestError(ctx context.Context, err error) error {
-	if cause := ctx.Err(); cause != nil {
-		var httpErr *HTTPStatusError
-		if !errors.As(err, &httpErr) {
-			return cause
-		}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		err = errors.Join(err, ctxErr)
+	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
+		err = errors.Join(err, cause)
 	}
 	return err
 }
