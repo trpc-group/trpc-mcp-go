@@ -555,8 +555,8 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 		}
 		fields, err := c.toolHeadersForCall(ctx, callToolReq.Params.Name)
 		if err != nil {
-			if c.tasksEnabled && ctx.Err() != nil {
-				return nil, ctx.Err()
+			if c.tasksEnabled {
+				return nil, taskRequestError(ctx, err)
 			}
 			return nil, err
 		}
@@ -566,11 +566,6 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 	}
 	if c.tasksEnabled {
 		return c.callToolTask(ctx, callToolReq)
-	}
-
-	var status rpcHTTPStatus
-	if c.usesStatelessProtocol() {
-		ctx = context.WithValue(ctx, rpcHTTPStatusKey{}, &status)
 	}
 
 	// Create request
@@ -590,7 +585,7 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 	}
 
 	if err := response.toolCallError("tool call error"); err != nil {
-		return nil, status.wrap(req.Method, err)
+		return nil, err
 	}
 
 	return parseCallToolResult(&response.Result)

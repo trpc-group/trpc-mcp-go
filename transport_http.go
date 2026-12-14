@@ -123,19 +123,23 @@ func (e *HTTPStatusError) Error() string {
 // Unwrap returns the underlying transport or protocol error.
 func (e *HTTPStatusError) Unwrap() error { return e.cause }
 
-type rpcHTTPStatusKey struct{}
+// HTTPStatus returns the status received from the HTTP server. Retry
+// classification reads it instead of matching the error text.
+func (e *HTTPStatusError) HTTPStatus() int { return e.StatusCode }
 
-// rpcHTTPStatus associates an HTTP status with the JSON-RPC error in the same
-// response. Transport retry treats the decoded response as received.
+// rpcHTTPStatus records the transport metadata of a decoded JSON-RPC response.
 type rpcHTTPStatus struct {
-	code int
+	code   int
+	method string
 }
 
-func (s rpcHTTPStatus) wrap(method string, err error) error {
-	if s.code == 0 {
+func (s rpcHTTPStatus) wrap(err error) error {
+	// 2xx responses succeeded at the HTTP layer. Their failures are protocol
+	// errors and must not be reported as unexpected HTTP statuses.
+	if s.code < http.StatusMultipleChoices {
 		return err
 	}
-	return &HTTPStatusError{StatusCode: s.code, Method: method, cause: err}
+	return &HTTPStatusError{StatusCode: s.code, Method: s.method, cause: err}
 }
 
 // transport represents the interface for the communication transport layer

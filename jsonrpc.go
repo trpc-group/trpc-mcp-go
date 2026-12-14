@@ -65,7 +65,8 @@ type JSONRPCError struct {
 type ToolCallRPCError struct {
 	Code    int
 	Message string
-	Data    interface{}
+	// Data contains the original JSON from the optional error data field.
+	Data json.RawMessage
 }
 
 // Error describes the tool call's JSON-RPC failure.
@@ -277,10 +278,11 @@ func formatJSONRPCMessage(msg interface{}) string {
 
 // rpcResponse keeps the JSON-RPC envelope separate from the result payload.
 type rpcResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   json.RawMessage `json:"error,omitempty"`
+	JSONRPC    string          `json:"jsonrpc"`
+	ID         json.RawMessage `json:"id,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      json.RawMessage `json:"error,omitempty"`
+	httpStatus rpcHTTPStatus
 }
 
 func (r *rpcResponse) checkResult() error {
@@ -299,9 +301,9 @@ func (r *rpcResponse) responseError(operation string) error {
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(r.Error, &rpcErr); err != nil {
-		return fmt.Errorf("failed to parse error response: %w", err)
+		return r.httpStatus.wrap(fmt.Errorf("failed to parse error response: %w", err))
 	}
-	return fmt.Errorf("%s error: %s (code: %d)", operation, rpcErr.Message, rpcErr.Code)
+	return r.httpStatus.wrap(fmt.Errorf("%s error: %s (code: %d)", operation, rpcErr.Message, rpcErr.Code))
 }
 
 func responseID(id json.RawMessage) string {
@@ -318,15 +320,9 @@ func (r *rpcResponse) toolCallError(operation string) error {
 	if len(r.Error) == 0 {
 		return nil
 	}
-	var rpcErr struct {
-		Code    int         `json:"code"`
-		Message string      `json:"message"`
-		Data    interface{} `json:"data,omitempty"`
-	}
+	var rpcErr ToolCallRPCError
 	if err := json.Unmarshal(r.Error, &rpcErr); err != nil {
-		return fmt.Errorf("failed to parse error response: %w", err)
+		return r.httpStatus.wrap(fmt.Errorf("failed to parse error response: %w", err))
 	}
-	return fmt.Errorf("%s: %w", operation, &ToolCallRPCError{
-		Code: rpcErr.Code, Message: rpcErr.Message, Data: rpcErr.Data,
-	})
+	return r.httpStatus.wrap(fmt.Errorf("%s: %w", operation, &rpcErr))
 }

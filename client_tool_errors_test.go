@@ -78,7 +78,7 @@ func TestCallToolStreamableHTTPErrors(t *testing.T) {
 			result, err := c.CallTool(ctx, taskToolRequest())
 			switch {
 			case tc.rpcError:
-				_ = requireToolCallRPCError(t, err)
+				require.Nil(t, requireToolCallRPCError(t, err).Data)
 				var httpErr *HTTPStatusError
 				require.NotErrorAs(t, err, &httpErr)
 			case tc.toolError:
@@ -98,34 +98,34 @@ func TestCallToolStreamableHTTPErrors(t *testing.T) {
 }
 
 func TestCallToolStatelessHTTPAndRPCError(t *testing.T) {
+	const errorData = `{"id":9007199254740993,"value":1e400}`
 	for _, withTasks := range []bool{false, true} {
-		for _, failedMethod := range []string{MethodToolsCall, "tasks/get"} {
+		for _, failedMethod := range []string{MethodToolsList, MethodToolsCall, "tasks/get"} {
 			if !withTasks && failedMethod == "tasks/get" {
 				continue
 			}
 			t.Run(fmt.Sprintf("tasks=%v/%s", withTasks, failedMethod), func(t *testing.T) {
 				var failures atomic.Int32
+				var submissions atomic.Int32
+				status := http.StatusServiceUnavailable
+				if failedMethod == MethodToolsList {
+					status = http.StatusForbidden
+				}
 				c := statelessTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 					req := modernRequest(t, r)
+					if req.Method == MethodToolsCall {
+						submissions.Add(1)
+					}
 					if req.Method == failedMethod {
 						failures.Add(1)
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(http.StatusServiceUnavailable)
-						require.NoError(t, json.NewEncoder(w).Encode(newJSONRPCErrorResponse(
-							req.ID, ErrCodeInvalidParams, "invalid params", map[string]string{"param": "value"},
-						)))
+						writeToolTestRPCError(t, w, req, status, json.RawMessage(errorData))
 						return
 					}
 					switch req.Method {
 					case "server/discover":
 						modernReply(t, w, req, modernDiscovery())
 					case MethodToolsList:
-						modernReply(t, w, req, map[string]interface{}{
-							"resultType": "complete",
-							"tools": []interface{}{map[string]interface{}{
-								"name": taskToolRequest().Params.Name, "inputSchema": map[string]string{"type": "object"},
-							}},
-						})
+						taskLifecycleTools(t, w, req)
 					case MethodToolsCall:
 						modernReply(t, w, req, taskHandle())
 					default:
@@ -137,8 +137,12 @@ func TestCallToolStatelessHTTPAndRPCError(t *testing.T) {
 				_, err := c.Initialize(ctx, nil)
 				require.NoError(t, err)
 				_, err = c.CallTool(ctx, taskToolRequest())
-				requireHTTPStatus(t, err, failedMethod, http.StatusServiceUnavailable)
-				if withTasks {
+				requireHTTPStatus(t, err, failedMethod, status)
+				switch {
+				case failedMethod == MethodToolsList:
+					require.ErrorContains(t, err, "list tools error: invalid params (code: -32602)")
+					require.Zero(t, submissions.Load())
+				case withTasks:
 					var taskErr *TaskError
 					require.ErrorAs(t, err, &taskErr)
 					if failedMethod == "tasks/get" {
@@ -147,10 +151,10 @@ func TestCallToolStatelessHTTPAndRPCError(t *testing.T) {
 					var rpcErr *TaskRPCError
 					require.ErrorAs(t, err, &rpcErr)
 					require.Equal(t, ErrCodeInvalidParams, rpcErr.Code)
-					require.JSONEq(t, `{"param":"value"}`, string(rpcErr.Data))
-				} else {
+					require.Equal(t, errorData, string(rpcErr.Data))
+				default:
 					rpcErr := requireToolCallRPCError(t, err)
-					require.Equal(t, map[string]interface{}{"param": "value"}, rpcErr.Data)
+					require.Equal(t, errorData, string(rpcErr.Data))
 				}
 				require.EqualValues(t, 1, failures.Load(), "valid protocol errors must not be retried")
 			})
@@ -158,7 +162,78 @@ func TestCallToolStatelessHTTPAndRPCError(t *testing.T) {
 	}
 }
 
+func TestCallToolStatelessIsolatesNestedHTTPStatus(t *testing.T) {
+	nested := statelessTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		req := modernRequest(t, r)
+		switch req.Method {
+		case "server/discover":
+			modernReply(t, w, req, modernDiscovery())
+		case MethodToolsList:
+			writeToolTestRPCError(t, w, req, http.StatusForbidden, nil)
+		default:
+			t.Errorf("unexpected nested request method %q", req.Method)
+		}
+	})
+	outer := statelessTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		req := modernRequest(t, r)
+		switch req.Method {
+		case "server/discover":
+			modernReply(t, w, req, modernDiscovery())
+		case MethodToolsList:
+			taskLifecycleTools(t, w, req)
+		case MethodToolsCall:
+			writeToolTestRPCError(t, w, req, http.StatusOK, nil)
+		default:
+			t.Errorf("unexpected outer request method %q", req.Method)
+		}
+	}, WithHTTPReqHandler(toolTestHTTPHandler(func(ctx context.Context, c *http.Client, req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Mcp-Method") == MethodToolsCall {
+			const requests = 2
+			failures := make(chan error, requests)
+			for i := 0; i < requests; i++ {
+				go func() {
+					_, err := nested.ListTools(ctx, &ListToolsRequest{})
+					failures <- err
+				}()
+			}
+			for i := 0; i < requests; i++ {
+				if err := <-failures; err == nil {
+					t.Error("expected nested tools/list failure")
+				}
+			}
+		}
+		return c.Do(req.WithContext(ctx))
+	})))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := nested.Initialize(ctx, nil)
+	require.NoError(t, err)
+	_, err = outer.Initialize(ctx, nil)
+	require.NoError(t, err)
+	_, err = outer.CallTool(ctx, taskToolRequest())
+	requireToolCallRPCError(t, err)
+	var status *HTTPStatusError
+	require.NotErrorAs(t, err, &status)
+}
+
 func TestCallToolLegacySSEHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cancelBody bool
+		withTasks  bool
+	}{
+		{name: "HTTP rejection"},
+		{name: "canceled body read with retry", cancelBody: true},
+		{name: "canceled task body read", cancelBody: true, withTasks: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCallToolLegacySSEHTTPStatus(t, tc.cancelBody, tc.withTasks)
+		})
+	}
+}
+
+func checkCallToolLegacySSEHTTPStatus(t *testing.T, cancelBody, withTasks bool) {
+	t.Helper()
 	var messages = make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -186,22 +261,230 @@ func TestCallToolLegacySSEHTTPStatus(t *testing.T) {
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
 		case MethodToolsCall:
+			if cancelBody {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				return
+			}
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		default:
 			t.Errorf("unexpected request method %q", req.Method)
 		}
 	}))
 	defer server.Close()
-	c, err := NewSSEClient(server.URL, Implementation{Name: "test", Version: "1"})
-	require.NoError(t, err)
-	defer func() { require.NoError(t, c.Close()) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+	options := []ClientOption{WithRetry(smallHTTPStatusRetry()), WithTasks(withTasks)}
+	if cancelBody {
+		options = append(options, WithHTTPReqHandler(toolTestHTTPHandler(func(ctx context.Context, c *http.Client, req *http.Request) (*http.Response, error) {
+			resp, err := c.Do(req.WithContext(ctx))
+			if err == nil && resp.StatusCode == http.StatusServiceUnavailable {
+				cancelCall()
+			}
+			return resp, err
+		})))
+	}
+	c, err := NewSSEClient(server.URL, Implementation{Name: "test", Version: "1"}, options...)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close()) }()
 	_, err = c.Initialize(ctx, nil)
 	require.NoError(t, err)
-	_, err = c.CallTool(ctx, taskToolRequest())
+	_, err = c.CallTool(callCtx, taskToolRequest())
 	require.ErrorIs(t, err, ErrHTTPRequestFailed)
 	requireHTTPStatus(t, err, MethodToolsCall, http.StatusServiceUnavailable)
+	if withTasks {
+		var taskErr *TaskError
+		require.ErrorAs(t, err, &taskErr)
+	}
+	if cancelBody {
+		require.ErrorIs(t, err, context.Canceled)
+	}
+}
+
+func TestCallToolDoesNotRetryRejectedStatus(t *testing.T) {
+	// The body mentions a retryable status on purpose: classification must use
+	// the response status instead of matching error text.
+	const body = "forbidden: upstream status 500 while validating the caller"
+	t.Run("stateless", func(t *testing.T) {
+		var calls atomic.Int32
+		c := statelessTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			req := modernRequest(t, r)
+			switch req.Method {
+			case "server/discover":
+				modernReply(t, w, req, modernDiscovery())
+			case MethodToolsList:
+				taskLifecycleTools(t, w, req)
+			case MethodToolsCall:
+				calls.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = fmt.Fprint(w, body)
+			default:
+				t.Errorf("unexpected request method %q", req.Method)
+			}
+		}, WithRetry(smallHTTPStatusRetry()))
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err := c.Initialize(ctx, nil)
+		require.NoError(t, err)
+		_, err = c.CallTool(ctx, taskToolRequest())
+		requireHTTPStatus(t, err, MethodToolsCall, http.StatusForbidden)
+		require.EqualValues(t, 1, calls.Load(), "a rejected status must not be retried")
+	})
+	t.Run("legacy SSE", func(t *testing.T) {
+		var calls atomic.Int32
+		server := newLegacySSEToolServer(t, func(w http.ResponseWriter, req *JSONRPCRequest) {
+			switch req.Method {
+			case MethodToolsCall:
+				calls.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = fmt.Fprint(w, body)
+			default:
+				t.Errorf("unexpected request method %q", req.Method)
+			}
+		})
+		c, err := NewSSEClient(server.URL, Implementation{Name: "test", Version: "1"},
+			WithRetry(smallHTTPStatusRetry()))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, c.Close()) }()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err = c.Initialize(ctx, nil)
+		require.NoError(t, err)
+		_, err = c.CallTool(ctx, taskToolRequest())
+		requireHTTPStatus(t, err, MethodToolsCall, http.StatusForbidden)
+		require.EqualValues(t, 1, calls.Load(), "a rejected status must not be retried")
+	})
+}
+
+func TestCallToolKeepsStatusWhenBackoffExpires(t *testing.T) {
+	retry := RetryConfig{
+		MaxRetries: 3, InitialBackoff: time.Second, BackoffFactor: 1, MaxBackoff: time.Second,
+	}
+	for _, transport := range []string{"stateless", "legacy SSE"} {
+		t.Run(transport, func(t *testing.T) {
+			var calls atomic.Int32
+			toolCall := func(w http.ResponseWriter) {
+				calls.Add(1)
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}
+			var c *Client
+			switch transport {
+			case "stateless":
+				c = statelessTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+					req := modernRequest(t, r)
+					switch req.Method {
+					case "server/discover":
+						modernReply(t, w, req, modernDiscovery())
+					case MethodToolsList:
+						taskLifecycleTools(t, w, req)
+					case MethodToolsCall:
+						toolCall(w)
+					default:
+						t.Errorf("unexpected request method %q", req.Method)
+					}
+				}, WithRetry(retry))
+			default:
+				server := newLegacySSEToolServer(t, func(w http.ResponseWriter, req *JSONRPCRequest) {
+					switch req.Method {
+					case MethodToolsCall:
+						toolCall(w)
+					default:
+						t.Errorf("unexpected request method %q", req.Method)
+					}
+				})
+				client, err := NewSSEClient(server.URL, Implementation{Name: "test", Version: "1"}, WithRetry(retry))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, client.Close()) })
+				c = client
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, err := c.Initialize(ctx, nil)
+			require.NoError(t, err)
+			callCtx, cancelCall := context.WithTimeout(ctx, 300*time.Millisecond)
+			defer cancelCall()
+			_, err = c.CallTool(callCtx, taskToolRequest())
+			requireHTTPStatus(t, err, MethodToolsCall, http.StatusServiceUnavailable)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.EqualValues(t, 1, calls.Load(), "the deadline must stop the retry loop")
+		})
+	}
+}
+
+func TestCallToolProtocolErrorOnAcceptedStatus(t *testing.T) {
+	c := statelessTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		req := modernRequest(t, r)
+		switch req.Method {
+		case "server/discover":
+			modernReply(t, w, req, modernDiscovery())
+		case MethodToolsList:
+			taskLifecycleTools(t, w, req)
+		case MethodToolsCall:
+			writeToolTestRPCError(t, w, req, http.StatusAccepted, nil)
+		default:
+			t.Errorf("unexpected request method %q", req.Method)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := c.Initialize(ctx, nil)
+	require.NoError(t, err)
+	_, err = c.CallTool(ctx, taskToolRequest())
+	requireToolCallRPCError(t, err)
+	var status *HTTPStatusError
+	require.NotErrorAs(t, err, &status, "a 2xx response is not an unexpected HTTP status")
+}
+
+// newLegacySSEToolServer serves the legacy SSE transport and delegates every
+// request other than the session bootstrap to handle.
+func newLegacySSEToolServer(t *testing.T, handle func(http.ResponseWriter, *JSONRPCRequest)) *httptest.Server {
+	t.Helper()
+	messages := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: endpoint\ndata: /message\n\n")
+			w.(http.Flusher).Flush()
+			for {
+				select {
+				case message := <-messages:
+					_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", message)
+					w.(http.Flusher).Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		var req JSONRPCRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch req.Method {
+		case MethodInitialize:
+			response, err := json.Marshal(newJSONRPCResponse(req.ID, testHTTPInitializeResponse()))
+			require.NoError(t, err)
+			messages <- response
+			w.WriteHeader(http.StatusAccepted)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			handle(w, &req)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func writeToolTestRPCError(t *testing.T, w http.ResponseWriter, req *JSONRPCRequest, status int, data interface{}) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(newJSONRPCErrorResponse(req.ID, ErrCodeInvalidParams, "invalid params", data)); err != nil {
+		t.Error(err)
+	}
 }
 
 type toolTestHTTPHandler func(context.Context, *http.Client, *http.Request) (*http.Response, error)

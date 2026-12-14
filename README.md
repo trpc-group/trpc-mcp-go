@@ -58,8 +58,9 @@ See [Tasks client scope, usage and validation](TASKS.md) for the opt-in SEP-2663
 ## Inspect tool call errors
 
 Use `errors.As` with the error returned by `CallTool` to read the HTTP status
-and the MCP request method. The method identifies the request that failed, for
-example `tools/call` for a submission or `tasks/get` while waiting for a task.
+and the MCP request method. The method identifies the request that failed,
+such as `tools/list` during stateless schema discovery, `tools/call` for a
+submission, or `tasks/get` while waiting for a task.
 
 ```go
 result, err := client.CallTool(ctx, request)
@@ -77,10 +78,18 @@ if err == nil && result.IsError {
 ```
 
 Stateless HTTP failures can carry both an HTTP status and a JSON-RPC error.
-Calls using `WithTasks` expose JSON-RPC failures as `*mcp.TaskRPCError` and
-preserve the task handle in `*mcp.TaskError` when available. Transport failures
-with no HTTP response retain their underlying error, including context
-cancellation and deadlines.
+Calls using `WithTasks` expose tool and task RPC failures as `*mcp.TaskRPCError`
+and preserve the task handle in `*mcp.TaskError` when available.
+`ToolCallRPCError.Data` and `TaskRPCError.Data` retain the original JSON when
+the server includes error data. Use `errors.Is` to detect context cancellation
+or deadlines, including when reading an HTTP error response fails.
+
+`*mcp.HTTPStatusError` reports responses that failed at the HTTP layer, so a
+protocol error inside a 2xx response keeps only its JSON-RPC error. Retry
+classifies it by status code instead of error text, so a rejected request is
+never resent because its body mentions another status. When the context expires
+during retry backoff, the returned error keeps the last attempt's status and
+still matches `errors.Is` for the context cause.
 
 ## Installation
 

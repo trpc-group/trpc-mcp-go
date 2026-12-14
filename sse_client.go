@@ -612,11 +612,15 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 
 	// Check response status.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		cause := fmt.Errorf("%w: status code %d, body: %s", ErrHTTPRequestFailed, resp.StatusCode, bodyBytes)
+		if readErr != nil {
+			cause = fmt.Errorf("%w: failed to read response body: %w", cause, readErr)
+		}
 		return nil, &HTTPStatusError{
 			StatusCode: resp.StatusCode,
 			Method:     req.Method,
-			cause:      fmt.Errorf("%w: status code %d, body: %s", ErrHTTPRequestFailed, resp.StatusCode, string(bodyBytes)),
+			cause:      cause,
 		}
 	}
 

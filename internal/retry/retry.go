@@ -8,6 +8,7 @@ package retry
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,6 +54,27 @@ var retryableStatusCodes = []string{
 	"509",                                                  // 509 - Bandwidth Limit Exceeded (non-standard, not defined in net/http)
 	strconv.Itoa(http.StatusNotExtended),                   // 510 - Not Extended
 	strconv.Itoa(http.StatusNetworkAuthenticationRequired), // 511 - Network Authentication Required
+}
+
+// StatusError is implemented by transport errors that report the HTTP status of
+// the response they describe. Retry classification prefers it over error text,
+// so a non-retryable response is never retried because its body mentions
+// another status code.
+type StatusError interface {
+	error
+	// HTTPStatus returns the status received from the HTTP server.
+	HTTPStatus() int
+}
+
+// isRetryableStatus reports whether a structured HTTP status may be retried.
+// It mirrors retryableStatusCodes without matching text.
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
+		return true
+	}
+	return code >= http.StatusInternalServerError &&
+		code <= http.StatusNetworkAuthenticationRequired
 }
 
 // Config defines configuration for retry behavior.
@@ -108,6 +130,13 @@ func (c Config) Validate() Config {
 func IsRetryableError(err error) bool {
 	if err == nil {
 		return false
+	}
+
+	// A structured status describes the response exactly. Matching its text
+	// could resend a request that the server already rejected.
+	var status StatusError
+	if errors.As(err, &status) {
+		return isRetryableStatus(status.HTTPStatus())
 	}
 
 	errStr := strings.ToLower(err.Error())
@@ -173,13 +202,18 @@ func Execute(
 		// Check context cancellation before each attempt
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return contextError(lastErr, ctx.Err())
 		default:
 		}
 
 		lastErr = operation()
 		if lastErr == nil {
 			return nil // Success
+		}
+
+		// The operation may carry response metadata alongside the context error.
+		if cause := ctx.Err(); cause != nil && errors.Is(lastErr, cause) {
+			return lastErr
 		}
 
 		// Check if error is retryable
@@ -205,7 +239,7 @@ func Execute(
 		// Wait before retry
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return contextError(lastErr, ctx.Err())
 		case <-time.After(backoff):
 		}
 	}
@@ -213,4 +247,17 @@ func Execute(
 	// All retry attempts exhausted
 	// Return the original error without additional wrapping to avoid deep error chains
 	return lastErr
+}
+
+// contextError keeps the last attempt's metadata, such as the HTTP status of a
+// rejected response, while still reporting the context cause to errors.Is.
+func contextError(lastErr, cause error) error {
+	switch {
+	case lastErr == nil:
+		return cause
+	case errors.Is(lastErr, cause):
+		return lastErr
+	default:
+		return errors.Join(lastErr, cause)
+	}
 }

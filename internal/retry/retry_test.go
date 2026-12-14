@@ -9,10 +9,21 @@ package retry
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 )
+
+// statusTestError reports a structured HTTP status like the client transports do.
+type statusTestError struct {
+	status int
+	text   string
+}
+
+func (e statusTestError) Error() string   { return e.text }
+func (e statusTestError) HTTPStatus() int { return e.status }
 
 func TestIsRetryableError(t *testing.T) {
 	tests := []struct {
@@ -71,6 +82,46 @@ func TestIsRetryableError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := IsRetryableError(tt.err)
 			if result != tt.expected {
+				t.Errorf("IsRetryableError(%v) = %v, expected %v", tt.err, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestIsRetryableErrorUsesStructuredStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		expected bool
+	}{
+		{
+			name:     "rejected status whose body mentions a retryable code",
+			err:      statusTestError{status: http.StatusForbidden, text: "status code 403, body: upstream status 500"},
+			expected: false,
+		},
+		{
+			name:     "retryable status",
+			err:      statusTestError{status: http.StatusServiceUnavailable, text: "status code 503"},
+			expected: true,
+		},
+		{
+			name:     "wrapped rejected status",
+			err:      fmt.Errorf("tool call request failed: %w", statusTestError{status: http.StatusForbidden, text: "code 500 in body"}),
+			expected: false,
+		},
+		{
+			name: "joined retryable status",
+			err: errors.Join(
+				statusTestError{status: http.StatusTooManyRequests, text: "rate limited"},
+				errors.New("connection refused"),
+			),
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if result := IsRetryableError(tt.err); result != tt.expected {
 				t.Errorf("IsRetryableError(%v) = %v, expected %v", tt.err, result, tt.expected)
 			}
 		})
@@ -211,12 +262,43 @@ func TestExecute_ContextCancellation(t *testing.T) {
 
 	err := Execute(ctx, operation, config, "test_operation")
 
-	if err != context.DeadlineExceeded {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Expected context deadline exceeded, got: %v", err)
 	}
 	// Should have been called at least once
 	if callCount < 1 {
 		t.Errorf("Expected at least 1 call, got %d", callCount)
+	}
+}
+
+func TestExecute_ContextCancellationKeepsLastError(t *testing.T) {
+	config := &Config{
+		MaxRetries:     3,
+		InitialBackoff: time.Second,
+		BackoffFactor:  1.0,
+		MaxBackoff:     time.Second,
+	}
+
+	last := statusTestError{status: http.StatusServiceUnavailable, text: "status code 503"}
+	callCount := 0
+	operation := func() error {
+		callCount++
+		return last
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	err := Execute(ctx, operation, config, "test_operation")
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Expected context deadline exceeded, got: %v", err)
+	}
+	if !errors.Is(err, last) {
+		t.Errorf("Expected the last attempt error to be preserved, got: %v", err)
+	}
+	if callCount != 1 {
+		t.Errorf("Expected 1 call before the deadline, got %d", callCount)
 	}
 }
 

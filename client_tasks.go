@@ -318,24 +318,26 @@ func (c *Client) taskAction(ctx context.Context, method, id string, params map[s
 	return nil
 }
 func (c *Client) taskRequest(ctx context.Context, method string, params map[string]interface{}) (*json.RawMessage, error) {
-	var status rpcHTTPStatus
-	if c.usesStatelessProtocol() {
-		ctx = context.WithValue(ctx, rpcHTTPStatusKey{}, &status)
-	}
 	response, err := c.transport.sendRequest(ctx, newJSONRPCRequest(c.requestID.Add(1), method, params))
 	if err != nil {
-		var httpErr *HTTPStatusError
-		if ctx.Err() != nil && !errors.As(err, &httpErr) {
-			return nil, ctx.Err()
-		}
-		return nil, err
+		return nil, taskRequestError(ctx, err)
 	}
 	if len(response.Error) != 0 {
 		var rpcErr TaskRPCError
 		if err := json.Unmarshal(response.Error, &rpcErr); err != nil {
-			return nil, err
+			return nil, response.httpStatus.wrap(err)
 		}
-		return nil, status.wrap(method, &rpcErr)
+		return nil, response.httpStatus.wrap(&rpcErr)
 	}
 	return &response.Result, nil
+}
+
+func taskRequestError(ctx context.Context, err error) error {
+	if cause := ctx.Err(); cause != nil {
+		var httpErr *HTTPStatusError
+		if !errors.As(err, &httpErr) {
+			return cause
+		}
+	}
+	return err
 }

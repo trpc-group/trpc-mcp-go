@@ -354,7 +354,7 @@ func (t *streamableHTTPClientTransport) send(
 
 	// Modern servers carry protocol errors in non-2xx JSON responses too.
 	if modern {
-		return t.readStatelessResponse(ctx, httpResp, req)
+		return t.readStatelessResponse(httpResp, req)
 	}
 
 	// If not SSE, handle as JSON
@@ -385,30 +385,24 @@ func (t *streamableHTTPClientTransport) send(
 }
 
 func (t *streamableHTTPClientTransport) readStatelessResponse(
-	ctx context.Context,
 	resp *http.Response,
 	req *JSONRPCRequest,
 ) (*rpcResponse, error) {
-	var status rpcHTTPStatus
-	if resp.StatusCode != http.StatusOK {
-		status.code = resp.StatusCode
-	}
+	status := rpcHTTPStatus{code: resp.StatusCode, method: req.Method}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, status.wrap(req.Method, err)
+		return nil, status.wrap(err)
 	}
 	response, err := statelessHTTPResponse(body, req.ID, resp.StatusCode)
 	if err != nil {
-		return nil, status.wrap(req.Method, fmt.Errorf("stateless HTTP status %d: %w", resp.StatusCode, err))
+		return nil, status.wrap(fmt.Errorf("stateless HTTP status %d: %w", resp.StatusCode, err))
 	}
-	if status.code != 0 {
-		if len(response.Error) == 0 {
-			return nil, status.wrap(req.Method, fmt.Errorf("unexpected stateless HTTP status %d", resp.StatusCode))
-		}
-		if observed, ok := ctx.Value(rpcHTTPStatusKey{}).(*rpcHTTPStatus); ok {
-			*observed = status
-		}
+	if resp.StatusCode != http.StatusOK && len(response.Error) == 0 {
+		return nil, status.wrap(fmt.Errorf("unexpected stateless HTTP status %d", resp.StatusCode))
 	}
+	// Keep decoded protocol errors on the response so transport retry sees
+	// only transport failures, even when the HTTP status is retryable.
+	response.httpStatus = status
 	return validateStatelessResult(response, req.Method, t.client.tasksEnabled)
 }
 
