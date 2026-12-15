@@ -142,7 +142,7 @@ func TestTaskErrorsRetainHTTPRPCAndCancellation(t *testing.T) {
 			defer cancel(nil)
 			var methods []string
 			handler := toolTestHTTPHandler(func(_ context.Context, _ *http.Client, req *http.Request) (*http.Response, error) {
-				defer req.Body.Close()
+				defer func() { require.NoError(t, req.Body.Close()) }()
 				var rpc JSONRPCRequest
 				require.NoError(t, json.NewDecoder(req.Body).Decode(&rpc))
 				methods = append(methods, rpc.Method)
@@ -219,7 +219,7 @@ func TestTaskResultDecodePreservesCancellation(t *testing.T) {
 			defer cancel(nil)
 			var methods []string
 			handler := toolTestHTTPHandler(func(_ context.Context, _ *http.Client, req *http.Request) (*http.Response, error) {
-				defer req.Body.Close()
+				defer func() { require.NoError(t, req.Body.Close()) }()
 				var rpc JSONRPCRequest
 				require.NoError(t, json.NewDecoder(req.Body).Decode(&rpc))
 				methods = append(methods, rpc.Method)
@@ -385,7 +385,7 @@ func TestCallToolStatelessIsolatesNestedHTTPStatus(t *testing.T) {
 	_, err = outer.Initialize(ctx, nil)
 	require.NoError(t, err)
 	_, err = outer.CallTool(ctx, taskToolRequest())
-	requireToolCallRPCError(t, err)
+	require.NotNil(t, requireToolCallRPCError(t, err))
 	var status *HTTPStatusError
 	require.NotErrorAs(t, err, &status)
 }
@@ -696,7 +696,7 @@ func TestCallToolProtocolErrorOnAcceptedStatus(t *testing.T) {
 	_, err := c.Initialize(ctx, nil)
 	require.NoError(t, err)
 	_, err = c.CallTool(ctx, taskToolRequest())
-	requireToolCallRPCError(t, err)
+	require.NotNil(t, requireToolCallRPCError(t, err))
 	var status *HTTPStatusError
 	require.NotErrorAs(t, err, &status, "a 2xx response is not an unexpected HTTP status")
 }
