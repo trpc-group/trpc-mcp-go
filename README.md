@@ -61,6 +61,8 @@ When using `WithHTTPReqHandler`, call `RPCMethodFromContext(ctx)` to identify an
 outbound MCP request or notification. This works with Streamable HTTP and legacy
 SSE. A transport wrapper can read the same value from `req.Context()` and check
 `req.Method` to track POST attempts through redirects without reading the body.
+If a `WithHTTPBeforeRequest` hook sets a new request context, derive it from the
+hook's `ctx` to retain the call's deadline and cancellation.
 
 ## Inspect tool call errors
 
@@ -91,12 +93,19 @@ and preserve the task handle in `*mcp.TaskError` when available.
 the server includes error data. Use `errors.Is` to detect context cancellation
 or deadlines, including when reading an HTTP error response fails.
 
-`*mcp.HTTPStatusError` reports responses that failed at the HTTP layer, so a
-protocol error inside a 2xx response keeps only its JSON-RPC error. Retry
-classifies it by status code instead of error text, so a rejected request is
-never resent because its body mentions another status. When the context expires
-during retry backoff, the returned error keeps the last attempt's status and
-still matches `errors.Is` for the context cause.
+`*mcp.HTTPStatusError` carries a status rejected by the transport or returned
+alongside an error from the HTTP handler. A JSON-RPC error decoded from a 2xx
+response is a protocol error. Older Streamable HTTP versions require HTTP 200
+for JSON replies to requests and report HTTP 202 as a status error without
+decoding the body. In legacy HTTP+SSE, a 202 POST acknowledges the request and
+the JSON-RPC reply arrives on the SSE connection.
+
+Retry uses a structured status when available, so a response rejected with 403
+is never retried because the error message mentions 500. When the context
+expires during retry backoff, the returned error keeps the last attempt's
+status and still matches `errors.Is` for the context error. The status describes
+the response returned by the handler, which may be from a redirected GET. To
+observe only Tool POST attempts, use the request context in a transport wrapper.
 
 ## Installation
 

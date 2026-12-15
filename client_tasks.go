@@ -157,18 +157,18 @@ func (c *Client) callToolTask(ctx context.Context, req *CallToolRequest) (*CallT
 	}
 	var state taskState
 	if err := json.Unmarshal(*raw, &state); err != nil {
-		return nil, &TaskError{Cause: err}
+		return nil, &TaskError{Cause: taskRequestError(ctx, err)}
 	}
 	switch state.ResultType {
 	case "", "complete":
 		result, err := parseCallToolResult(raw)
 		if err != nil {
-			return nil, &TaskError{Cause: err}
+			return nil, &TaskError{Cause: taskRequestError(ctx, err)}
 		}
 		return result, nil
 	case "task":
 		if state.ID == "" {
-			return nil, &TaskError{Cause: errors.New("task response has no taskId")}
+			return nil, &TaskError{Cause: taskRequestError(ctx, errors.New("task response has no taskId"))}
 		}
 		// Creation returns Task, not DetailedTask: always retrieve terminal payloads.
 		interval := state.PollInterval
@@ -177,7 +177,7 @@ func (c *Client) callToolTask(ctx context.Context, req *CallToolRequest) (*CallT
 		}
 		return c.pollToolTask(ctx, state.ID, interval)
 	default:
-		return nil, &TaskError{Cause: fmt.Errorf("unsupported tool resultType %q", state.ResultType)}
+		return nil, &TaskError{Cause: taskRequestError(ctx, fmt.Errorf("unsupported tool resultType %q", state.ResultType))}
 	}
 }
 
@@ -216,7 +216,7 @@ func (c *Client) pollToolTask(ctx context.Context, id string, interval *int64) (
 		}
 		var state taskState
 		if err := json.Unmarshal(*raw, &state); err != nil {
-			return nil, &TaskError{ID: id, Cause: err}
+			return nil, &TaskError{ID: id, Cause: taskRequestError(ctx, err)}
 		}
 		fail := func(err error) (*CallToolResult, error) {
 			return nil, &TaskError{ID: id, Status: state.Status, InputRequests: state.Inputs, Cause: taskRequestError(ctx, err)}
@@ -310,10 +310,10 @@ func (c *Client) taskAction(ctx context.Context, method, id string, params map[s
 		ResultType string `json:"resultType"`
 	}
 	if err := json.Unmarshal(*raw, &ack); err != nil {
-		return &TaskError{ID: id, Cause: err}
+		return &TaskError{ID: id, Cause: taskRequestError(ctx, err)}
 	}
 	if ack.ResultType != "complete" {
-		return &TaskError{ID: id, Cause: errors.New("invalid task acknowledgement")}
+		return &TaskError{ID: id, Cause: taskRequestError(ctx, errors.New("invalid task acknowledgement"))}
 	}
 	return nil
 }

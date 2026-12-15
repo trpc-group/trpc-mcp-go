@@ -110,6 +110,7 @@ type TransportAware interface {
 
 // HTTPBeforeRequestFunc is called before sending each HTTP request.
 // It can inspect and modify the request (e.g., add headers, modify URL).
+// Derive any replacement request context from ctx to retain call cancellation.
 // Returning an error will abort the request.
 type HTTPBeforeRequestFunc func(ctx context.Context, req *http.Request) error
 
@@ -365,6 +366,16 @@ func callToolParams(req *CallToolRequest, sendEmptyArguments bool) interface{} {
 func (c *Client) applyHTTPBeforeRequest(ctx context.Context, req *http.Request) error {
 	if c.httpBeforeRequestFunc != nil {
 		return c.httpBeforeRequestFunc(ctx, req)
+	}
+	return nil
+}
+
+func (c *Client) applyHTTPBeforeRPCRequest(req *http.Request, method string) error {
+	if err := c.applyHTTPBeforeRequest(req.Context(), req); err != nil {
+		return err
+	}
+	if RPCMethodFromContext(req.Context()) != method {
+		*req = *req.WithContext(context.WithValue(req.Context(), rpcMethodContextKey{}, method))
 	}
 	return nil
 }

@@ -15,11 +15,13 @@ import (
 	"trpc.group/trpc-go/trpc-mcp-go/internal/retry"
 )
 
-// HTTPReqHandler is a custom HTTP request handler interface.
-// RPCMethodFromContext identifies the JSON-RPC method when one is available.
-// Implementations must honor context cancellation and must not reconstruct or
-// retry a body-bearing request whose GetBody is nil. The SDK clears GetBody for
-// non-replayable task submissions and mutations, including after request hooks.
+// HTTPReqHandler is a custom HTTP request handler interface. RPCMethodFromContext
+// identifies the JSON-RPC method when one is available. Implementations must honor
+// context cancellation and must not reconstruct or retry a body-bearing request
+// whose GetBody is nil. The SDK clears GetBody for non-replayable task submissions
+// and mutations, including after request hooks.
+// Like http.Client.Do, Handle returns a response with an open body on success.
+// If it returns both a response and an error, the handler must close the body.
 type HTTPReqHandler interface {
 	Handle(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error)
 }
@@ -113,7 +115,8 @@ var (
 	ErrInvalidResponseType = errors.New("invalid response type")
 )
 
-// HTTPStatusError reports an unexpected HTTP response status for an MCP request.
+// HTTPStatusError carries the status of an HTTP response rejected by the
+// transport or returned alongside a handler error.
 // Use errors.As to read the status and errors.Is or errors.As to inspect the cause.
 type HTTPStatusError struct {
 	// StatusCode is the status received from the HTTP server.
@@ -138,6 +141,14 @@ func (e *HTTPStatusError) Unwrap() error { return e.cause }
 // HTTPStatus returns the status received from the HTTP server. Retry
 // classification reads it instead of matching the error text.
 func (e *HTTPStatusError) HTTPStatus() int { return e.StatusCode }
+
+func httpRequestError(resp *http.Response, method string, err error) error {
+	cause := fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
+	if resp == nil || resp.StatusCode == 0 {
+		return cause
+	}
+	return &HTTPStatusError{StatusCode: resp.StatusCode, Method: method, cause: cause}
+}
 
 // rpcHTTPStatus records the transport metadata of a decoded JSON-RPC response.
 type rpcHTTPStatus struct {

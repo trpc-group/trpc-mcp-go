@@ -595,7 +595,7 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 
 	// Apply HTTP before-request functions.
 	if t.client != nil {
-		if err := t.client.applyHTTPBeforeRequest(ctx, httpReq); err != nil {
+		if err := t.client.applyHTTPBeforeRPCRequest(httpReq, req.Method); err != nil {
 			return nil, fmt.Errorf("HTTP before-request failed: %w", err)
 		}
 	}
@@ -605,9 +605,9 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 		// Disable net/http body replay as well as the SDK retry loop.
 		httpReq.GetBody = nil
 	}
-	resp, err := t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
+	resp, err := t.httpReqHandler.Handle(httpReq.Context(), t.httpClient, httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
+		return nil, httpRequestError(resp, req.Method, err)
 	}
 	defer resp.Body.Close()
 
@@ -681,13 +681,13 @@ func (t *sseClientTransport) sendNotification(ctx context.Context, notification 
 
 	// Apply HTTP before-request functions.
 	if t.client != nil {
-		if err := t.client.applyHTTPBeforeRequest(ctx, httpReq); err != nil {
+		if err := t.client.applyHTTPBeforeRPCRequest(httpReq, notification.Method); err != nil {
 			return fmt.Errorf("HTTP before-request failed: %w", err)
 		}
 	}
 
 	// Send the request.
-	resp, err := t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
+	resp, err := t.httpReqHandler.Handle(httpReq.Context(), t.httpClient, httpReq)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
