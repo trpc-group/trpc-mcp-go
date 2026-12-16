@@ -369,6 +369,17 @@ func (c *Client) applyHTTPBeforeRequest(ctx context.Context, req *http.Request) 
 	return nil
 }
 
+func (c *Client) applyHTTPBeforeRPCRequest(req *http.Request) error {
+	ctx := req.Context()
+	if err := c.applyHTTPBeforeRequest(ctx, req); err != nil {
+		return err
+	}
+	if method := RPCMethodFromContext(ctx); RPCMethodFromContext(req.Context()) != method {
+		*req = *req.WithContext(context.WithValue(req.Context(), rpcMethodContextKey{}, method))
+	}
+	return nil
+}
+
 // GetState returns the current client state.
 func (c *Client) GetState() State {
 	if state := c.state.Load(); state != nil {

@@ -55,6 +55,15 @@ trpc-mcp-go supports three transport mechanisms for different deployment scenari
 
 See [Tasks client scope, usage and validation](TASKS.md) for the opt-in SEP-2663 client and explicit stateless HTTP discovery.
 
+## Observe HTTP requests
+
+With Streamable HTTP or legacy SSE, use `RPCMethodFromContext(ctx)` in a custom
+`HTTPReqHandler` or `RPCMethodFromContext(req.Context())` in a transport wrapper
+to read the JSON-RPC method. To track tool calls in a transport wrapper, check
+that `req.Method == http.MethodPost` and the RPC method is `mcp.MethodToolsCall`.
+This excludes `tools/list`, `tasks/get`, and redirected GETs without reading
+the request body.
+
 ## Installation
 
 ```bash

@@ -268,7 +268,8 @@ func (t *streamableHTTPClientTransport) send(
 	}
 
 	// Create HTTP request
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.serverURL.String(), bytes.NewReader(reqBytes))
+	requestCtx := context.WithValue(ctx, rpcMethodContextKey{}, req.Method)
+	httpReq, err := http.NewRequestWithContext(requestCtx, http.MethodPost, t.serverURL.String(), bytes.NewReader(reqBytes))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrHTTPRequestCreation, err)
 	}
@@ -299,7 +300,7 @@ func (t *streamableHTTPClientTransport) send(
 
 	// Apply HTTP before-request functions.
 	if t.client != nil {
-		if err := t.client.applyHTTPBeforeRequest(ctx, httpReq); err != nil {
+		if err := t.client.applyHTTPBeforeRPCRequest(httpReq); err != nil {
 			return nil, fmt.Errorf("HTTP before-request failed: %w", err)
 		}
 	}
@@ -325,7 +326,7 @@ func (t *streamableHTTPClientTransport) send(
 	}
 
 	// Send request using the handler
-	httpResp, err := t.httpReqHandler.Handle(ctx, t.httpClient, httpReq)
+	httpResp, err := t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
@@ -529,7 +530,8 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 	}
 
 	// Create HTTP request
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.serverURL.String(), bytes.NewReader(notifBytes))
+	requestCtx := context.WithValue(ctx, rpcMethodContextKey{}, notification.Method)
+	httpReq, err := http.NewRequestWithContext(requestCtx, http.MethodPost, t.serverURL.String(), bytes.NewReader(notifBytes))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrHTTPRequestCreation, err)
 	}
@@ -553,7 +555,7 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 
 	// Apply HTTP before-request functions.
 	if t.client != nil {
-		if err := t.client.applyHTTPBeforeRequest(ctx, httpReq); err != nil {
+		if err := t.client.applyHTTPBeforeRPCRequest(httpReq); err != nil {
 			return fmt.Errorf("HTTP before-request failed: %w", err)
 		}
 	}
@@ -561,7 +563,7 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 	// Send HTTP request.
 	var httpResp *http.Response
 	if t.httpReqHandler != nil {
-		httpResp, err = t.httpReqHandler.Handle(ctx, t.httpClient, httpReq) // Always use httpReqHandler as there's always a default value.
+		httpResp, err = t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
 	} else {
 		httpResp, err = t.httpClient.Do(httpReq)
 	}
