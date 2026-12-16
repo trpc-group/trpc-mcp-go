@@ -213,10 +213,7 @@ func (t *sseClientTransport) start(ctx context.Context) (err error) {
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return &HTTPStatusError{
-			StatusCode: resp.StatusCode,
-			cause:      fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, string(body)),
-		}
+		return fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, string(body))
 	}
 
 	// Check content type.
@@ -595,7 +592,7 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 
 	// Apply HTTP before-request functions.
 	if t.client != nil {
-		if err := t.client.applyHTTPBeforeRPCRequest(httpReq, req.Method); err != nil {
+		if err := t.client.applyHTTPBeforeRPCRequest(httpReq); err != nil {
 			return nil, fmt.Errorf("HTTP before-request failed: %w", err)
 		}
 	}
@@ -605,24 +602,16 @@ func (t *sseClientTransport) sendRequestInternal(ctx context.Context, req *JSONR
 		// Disable net/http body replay as well as the SDK retry loop.
 		httpReq.GetBody = nil
 	}
-	resp, err := t.httpReqHandler.Handle(httpReq.Context(), t.httpClient, httpReq)
+	resp, err := t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
 	if err != nil {
-		return nil, httpRequestError(resp, req.Method, err)
+		return nil, fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
 	defer resp.Body.Close()
 
 	// Check response status.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		bodyBytes, readErr := io.ReadAll(resp.Body)
-		cause := fmt.Errorf("%w: status code %d, body: %s", ErrHTTPRequestFailed, resp.StatusCode, bodyBytes)
-		if readErr != nil {
-			cause = fmt.Errorf("%w: failed to read response body: %w", cause, readErr)
-		}
-		return nil, &HTTPStatusError{
-			StatusCode: resp.StatusCode,
-			Method:     req.Method,
-			cause:      cause,
-		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("%w: status code %d, body: %s", ErrHTTPRequestFailed, resp.StatusCode, string(bodyBytes))
 	}
 
 	// In the SSE transport, the response should come via the SSE stream.
@@ -681,13 +670,13 @@ func (t *sseClientTransport) sendNotification(ctx context.Context, notification 
 
 	// Apply HTTP before-request functions.
 	if t.client != nil {
-		if err := t.client.applyHTTPBeforeRPCRequest(httpReq, notification.Method); err != nil {
+		if err := t.client.applyHTTPBeforeRPCRequest(httpReq); err != nil {
 			return fmt.Errorf("HTTP before-request failed: %w", err)
 		}
 	}
 
 	// Send the request.
-	resp, err := t.httpReqHandler.Handle(httpReq.Context(), t.httpClient, httpReq)
+	resp, err := t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}

@@ -57,55 +57,12 @@ See [Tasks client scope, usage and validation](TASKS.md) for the opt-in SEP-2663
 
 ## Observe HTTP requests
 
-When using `WithHTTPReqHandler`, call `RPCMethodFromContext(ctx)` to identify an
-outbound MCP request or notification. This works with Streamable HTTP and legacy
-SSE. A transport wrapper can read the same value from `req.Context()` and check
-`req.Method` to track POST attempts through redirects without reading the body.
-If a `WithHTTPBeforeRequest` hook sets a new request context, derive it from the
-hook's `ctx` to retain the call's deadline and cancellation.
-
-## Inspect tool call errors
-
-Use `errors.As` with the error returned by `CallTool` to read the HTTP status
-and the MCP request method. The method identifies the request that failed,
-such as `tools/list` during stateless schema discovery, `tools/call` for a
-submission, or `tasks/get` while waiting for a task.
-
-```go
-result, err := client.CallTool(ctx, request)
-var httpErr *mcp.HTTPStatusError
-if errors.As(err, &httpErr) {
-    log.Printf("MCP %s returned HTTP %d", httpErr.Method, httpErr.StatusCode)
-}
-var rpcErr *mcp.ToolCallRPCError
-if errors.As(err, &rpcErr) {
-    log.Printf("MCP tool call returned JSON-RPC code %d", rpcErr.Code)
-}
-if err == nil && result.IsError {
-    log.Print("MCP tool returned an execution error")
-}
-```
-
-Stateless HTTP failures can carry both an HTTP status and a JSON-RPC error.
-Calls using `WithTasks` expose tool and task RPC failures as `*mcp.TaskRPCError`
-and preserve the task handle in `*mcp.TaskError` when available.
-`ToolCallRPCError.Data` and `TaskRPCError.Data` retain the original JSON when
-the server includes error data. Use `errors.Is` to detect context cancellation
-or deadlines, including when reading an HTTP error response fails.
-
-`*mcp.HTTPStatusError` carries a status rejected by the transport or returned
-alongside an error from the HTTP handler. A JSON-RPC error decoded from a 2xx
-response is a protocol error. Older Streamable HTTP versions require HTTP 200
-for JSON replies to requests and report HTTP 202 as a status error without
-decoding the body. In legacy HTTP+SSE, a 202 POST acknowledges the request and
-the JSON-RPC reply arrives on the SSE connection.
-
-Retry uses a structured status when available, so a response rejected with 403
-is never retried because the error message mentions 500. When the context
-expires during retry backoff, the returned error keeps the last attempt's
-status and still matches `errors.Is` for the context error. The status describes
-the response returned by the handler, which may be from a redirected GET. To
-observe only Tool POST attempts, use the request context in a transport wrapper.
+With Streamable HTTP or legacy SSE, use `RPCMethodFromContext(ctx)` in a custom
+`HTTPReqHandler` or `RPCMethodFromContext(req.Context())` in a transport wrapper
+to read the JSON-RPC method. To track tool calls in a transport wrapper, check
+that `req.Method == http.MethodPost` and the RPC method is `mcp.MethodToolsCall`.
+This excludes `tools/list`, `tasks/get`, and redirected GETs without reading
+the request body.
 
 ## Installation
 

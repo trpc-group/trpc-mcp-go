@@ -51,7 +51,7 @@ func (c *Client) taskCallsOpen() bool {
 
 func (c *Client) beginTaskCall(ctx context.Context) (context.Context, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, taskRequestError(ctx, err)
+		return nil, nil, err
 	}
 	c.taskCallsMu.Lock()
 	defer c.taskCallsMu.Unlock()
@@ -157,18 +157,18 @@ func (c *Client) callToolTask(ctx context.Context, req *CallToolRequest) (*CallT
 	}
 	var state taskState
 	if err := json.Unmarshal(*raw, &state); err != nil {
-		return nil, &TaskError{Cause: taskRequestError(ctx, err)}
+		return nil, &TaskError{Cause: err}
 	}
 	switch state.ResultType {
 	case "", "complete":
 		result, err := parseCallToolResult(raw)
 		if err != nil {
-			return nil, &TaskError{Cause: taskRequestError(ctx, err)}
+			return nil, &TaskError{Cause: err}
 		}
 		return result, nil
 	case "task":
 		if state.ID == "" {
-			return nil, &TaskError{Cause: taskRequestError(ctx, errors.New("task response has no taskId"))}
+			return nil, &TaskError{Cause: errors.New("task response has no taskId")}
 		}
 		// Creation returns Task, not DetailedTask: always retrieve terminal payloads.
 		interval := state.PollInterval
@@ -177,7 +177,7 @@ func (c *Client) callToolTask(ctx context.Context, req *CallToolRequest) (*CallT
 		}
 		return c.pollToolTask(ctx, state.ID, interval)
 	default:
-		return nil, &TaskError{Cause: taskRequestError(ctx, fmt.Errorf("unsupported tool resultType %q", state.ResultType))}
+		return nil, &TaskError{Cause: fmt.Errorf("unsupported tool resultType %q", state.ResultType)}
 	}
 }
 
@@ -216,10 +216,10 @@ func (c *Client) pollToolTask(ctx context.Context, id string, interval *int64) (
 		}
 		var state taskState
 		if err := json.Unmarshal(*raw, &state); err != nil {
-			return nil, &TaskError{ID: id, Cause: taskRequestError(ctx, err)}
+			return nil, &TaskError{ID: id, Cause: err}
 		}
 		fail := func(err error) (*CallToolResult, error) {
-			return nil, &TaskError{ID: id, Status: state.Status, InputRequests: state.Inputs, Cause: taskRequestError(ctx, err)}
+			return nil, &TaskError{ID: id, Status: state.Status, InputRequests: state.Inputs, Cause: err}
 		}
 		if state.ID != id || state.ResultType != "complete" {
 			return fail(errors.New("invalid task response identity or resultType"))
@@ -263,7 +263,7 @@ func taskPollDelay(ms *int64) time.Duration {
 }
 func waitTask(ctx context.Context, delay time.Duration) error {
 	if err := ctx.Err(); err != nil {
-		return taskRequestError(ctx, err)
+		return err
 	}
 	if delay == 0 {
 		return nil
@@ -272,7 +272,7 @@ func waitTask(ctx context.Context, delay time.Duration) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return taskRequestError(ctx, ctx.Err())
+		return ctx.Err()
 	case <-timer.C:
 		return nil
 	}
@@ -310,34 +310,27 @@ func (c *Client) taskAction(ctx context.Context, method, id string, params map[s
 		ResultType string `json:"resultType"`
 	}
 	if err := json.Unmarshal(*raw, &ack); err != nil {
-		return &TaskError{ID: id, Cause: taskRequestError(ctx, err)}
+		return &TaskError{ID: id, Cause: err}
 	}
 	if ack.ResultType != "complete" {
-		return &TaskError{ID: id, Cause: taskRequestError(ctx, errors.New("invalid task acknowledgement"))}
+		return &TaskError{ID: id, Cause: errors.New("invalid task acknowledgement")}
 	}
 	return nil
 }
 func (c *Client) taskRequest(ctx context.Context, method string, params map[string]interface{}) (*json.RawMessage, error) {
 	response, err := c.transport.sendRequest(ctx, newJSONRPCRequest(c.requestID.Add(1), method, params))
 	if err != nil {
-		return nil, taskRequestError(ctx, err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
 	}
 	if len(response.Error) != 0 {
 		var rpcErr TaskRPCError
 		if err := json.Unmarshal(response.Error, &rpcErr); err != nil {
-			return nil, taskRequestError(ctx, response.httpStatus.wrap(err))
+			return nil, err
 		}
-		return nil, taskRequestError(ctx, response.httpStatus.wrap(&rpcErr))
+		return nil, &rpcErr
 	}
 	return &response.Result, nil
-}
-
-func taskRequestError(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
-		err = errors.Join(err, ctxErr)
-	}
-	if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
-		err = errors.Join(err, cause)
-	}
-	return err
 }

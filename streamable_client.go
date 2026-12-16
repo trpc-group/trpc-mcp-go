@@ -300,7 +300,7 @@ func (t *streamableHTTPClientTransport) send(
 
 	// Apply HTTP before-request functions.
 	if t.client != nil {
-		if err := t.client.applyHTTPBeforeRPCRequest(httpReq, req.Method); err != nil {
+		if err := t.client.applyHTTPBeforeRPCRequest(httpReq); err != nil {
 			return nil, fmt.Errorf("HTTP before-request failed: %w", err)
 		}
 	}
@@ -326,9 +326,9 @@ func (t *streamableHTTPClientTransport) send(
 	}
 
 	// Send request using the handler
-	httpResp, err := t.httpReqHandler.Handle(httpReq.Context(), t.httpClient, httpReq)
+	httpResp, err := t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
 	if err != nil {
-		return nil, httpRequestError(httpResp, req.Method, err)
+		return nil, fmt.Errorf("%w: %w", ErrHTTPRequestFailed, err)
 	}
 
 	defer httpResp.Body.Close()
@@ -343,8 +343,7 @@ func (t *streamableHTTPClientTransport) send(
 
 	// Check content type
 	contentType := httpResp.Header.Get(httputil.ContentTypeHeader)
-	successStatus := httpResp.StatusCode >= http.StatusOK && httpResp.StatusCode < http.StatusMultipleChoices
-	if strings.Contains(contentType, httputil.ContentTypeSSE) && successStatus && (!modern || httpResp.StatusCode == http.StatusOK) {
+	if strings.Contains(contentType, httputil.ContentTypeSSE) && (!modern || httpResp.StatusCode == http.StatusOK) {
 		// Handle response as SSE
 		raw, err := t.handleSSEResponse(ctx, httpResp, req.ID, options, state.generation)
 		if modern && err == nil {
@@ -355,16 +354,25 @@ func (t *streamableHTTPClientTransport) send(
 
 	// Modern servers carry protocol errors in non-2xx JSON responses too.
 	if modern {
-		return t.readStatelessResponse(httpResp, req)
+		body, err := io.ReadAll(httpResp.Body)
+		if err != nil {
+			return nil, err
+		}
+		raw, parseErr := statelessHTTPResponse(body, req.ID, httpResp.StatusCode)
+		if parseErr != nil {
+			return nil, fmt.Errorf("stateless HTTP status %d: %w", httpResp.StatusCode, parseErr)
+		}
+		if httpResp.StatusCode != http.StatusOK && len(raw.Error) == 0 {
+			return nil, fmt.Errorf("unexpected stateless HTTP status %d", httpResp.StatusCode)
+		}
+		return validateStatelessResult(raw, req.Method, t.client.tasksEnabled)
 	}
 
-	// Older Streamable HTTP JSON responses to requests require HTTP 200.
+	// If not SSE, handle as JSON
+
+	// Check status code
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, &HTTPStatusError{
-			StatusCode: httpResp.StatusCode,
-			Method:     req.Method,
-			cause:      fmt.Errorf("%w: status code %d", ErrHTTPRequestFailed, httpResp.StatusCode),
-		}
+		return nil, fmt.Errorf("%w: status code %d", ErrHTTPRequestFailed, httpResp.StatusCode)
 	}
 
 	// Read response body
@@ -381,28 +389,6 @@ func (t *streamableHTTPClientTransport) send(
 		return nil, err
 	}
 	return &response, nil
-}
-
-func (t *streamableHTTPClientTransport) readStatelessResponse(
-	resp *http.Response,
-	req *JSONRPCRequest,
-) (*rpcResponse, error) {
-	status := rpcHTTPStatus{code: resp.StatusCode, method: req.Method}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, status.wrap(err)
-	}
-	response, err := statelessHTTPResponse(body, req.ID, resp.StatusCode)
-	if err != nil {
-		return nil, status.wrap(fmt.Errorf("stateless HTTP status %d: %w", resp.StatusCode, err))
-	}
-	if resp.StatusCode != http.StatusOK && len(response.Error) == 0 {
-		return nil, status.wrap(fmt.Errorf("unexpected stateless HTTP status %d", resp.StatusCode))
-	}
-	// Keep decoded protocol errors on the response so transport retry sees
-	// only transport failures, even when the HTTP status is retryable.
-	response.httpStatus = status
-	return validateStatelessResult(response, req.Method, t.client.tasksEnabled)
 }
 
 // processEventData handles a complete JSON-RPC message from a POST SSE event.
@@ -569,7 +555,7 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 
 	// Apply HTTP before-request functions.
 	if t.client != nil {
-		if err := t.client.applyHTTPBeforeRPCRequest(httpReq, notification.Method); err != nil {
+		if err := t.client.applyHTTPBeforeRPCRequest(httpReq); err != nil {
 			return fmt.Errorf("HTTP before-request failed: %w", err)
 		}
 	}
@@ -577,7 +563,7 @@ func (t *streamableHTTPClientTransport) sendNotification(ctx context.Context, no
 	// Send HTTP request.
 	var httpResp *http.Response
 	if t.httpReqHandler != nil {
-		httpResp, err = t.httpReqHandler.Handle(httpReq.Context(), t.httpClient, httpReq)
+		httpResp, err = t.httpReqHandler.Handle(requestCtx, t.httpClient, httpReq)
 	} else {
 		httpResp, err = t.httpClient.Do(httpReq)
 	}

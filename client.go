@@ -110,7 +110,6 @@ type TransportAware interface {
 
 // HTTPBeforeRequestFunc is called before sending each HTTP request.
 // It can inspect and modify the request (e.g., add headers, modify URL).
-// Derive any replacement request context from ctx to retain call cancellation.
 // Returning an error will abort the request.
 type HTTPBeforeRequestFunc func(ctx context.Context, req *http.Request) error
 
@@ -370,11 +369,12 @@ func (c *Client) applyHTTPBeforeRequest(ctx context.Context, req *http.Request) 
 	return nil
 }
 
-func (c *Client) applyHTTPBeforeRPCRequest(req *http.Request, method string) error {
-	if err := c.applyHTTPBeforeRequest(req.Context(), req); err != nil {
+func (c *Client) applyHTTPBeforeRPCRequest(req *http.Request) error {
+	ctx := req.Context()
+	if err := c.applyHTTPBeforeRequest(ctx, req); err != nil {
 		return err
 	}
-	if RPCMethodFromContext(req.Context()) != method {
+	if method := RPCMethodFromContext(ctx); RPCMethodFromContext(req.Context()) != method {
 		*req = *req.WithContext(context.WithValue(req.Context(), rpcMethodContextKey{}, method))
 	}
 	return nil
@@ -545,9 +545,7 @@ func (c *Client) listTools(ctx context.Context, listToolsReq *ListToolsRequest) 
 
 // CallTool calls a tool. In stateless mode it discovers the tool schema in the
 // current authorization context before submission to derive parameter headers.
-// WithTasks enables task polling. Use errors.As to inspect HTTPStatusError,
-// ToolCallRPCError, and TaskRPCError. A tool failure may also be returned in
-// CallToolResult.IsError.
+// WithTasks enables task polling.
 func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*CallToolResult, error) {
 	if c.tasksEnabled {
 		taskCtx, finish, err := c.beginTaskCall(ctx)
@@ -566,8 +564,8 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 		}
 		fields, err := c.toolHeadersForCall(ctx, callToolReq.Params.Name)
 		if err != nil {
-			if c.tasksEnabled {
-				return nil, taskRequestError(ctx, err)
+			if c.tasksEnabled && ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			return nil, err
 		}
@@ -595,7 +593,7 @@ func (c *Client) CallTool(ctx context.Context, callToolReq *CallToolRequest) (*C
 		return nil, fmt.Errorf("tool call request failed: %w", err)
 	}
 
-	if err := response.toolCallError("tool call error"); err != nil {
+	if err := response.responseError("tool call"); err != nil {
 		return nil, err
 	}
 

@@ -60,20 +60,6 @@ type JSONRPCError struct {
 	} `json:"error"`
 }
 
-// ToolCallRPCError carries the server's JSON-RPC error for CallTool when task
-// polling is disabled. It can be retrieved with errors.As.
-type ToolCallRPCError struct {
-	Code    int
-	Message string
-	// Data contains the original JSON from the optional error data field.
-	Data json.RawMessage
-}
-
-// Error describes the tool call's JSON-RPC failure.
-func (e *ToolCallRPCError) Error() string {
-	return fmt.Sprintf("%s (code: %d)", e.Message, e.Code)
-}
-
 // JSONRPCNotification represents a JSON-RPC notification
 // Conforms to the JSONRPCNotification definition in schema.json
 type JSONRPCNotification struct {
@@ -278,11 +264,10 @@ func formatJSONRPCMessage(msg interface{}) string {
 
 // rpcResponse keeps the JSON-RPC envelope separate from the result payload.
 type rpcResponse struct {
-	JSONRPC    string          `json:"jsonrpc"`
-	ID         json.RawMessage `json:"id,omitempty"`
-	Result     json.RawMessage `json:"result,omitempty"`
-	Error      json.RawMessage `json:"error,omitempty"`
-	httpStatus rpcHTTPStatus
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
 }
 
 func (r *rpcResponse) checkResult() error {
@@ -301,9 +286,9 @@ func (r *rpcResponse) responseError(operation string) error {
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(r.Error, &rpcErr); err != nil {
-		return r.httpStatus.wrap(fmt.Errorf("failed to parse error response: %w", err))
+		return fmt.Errorf("failed to parse error response: %w", err)
 	}
-	return r.httpStatus.wrap(fmt.Errorf("%s error: %s (code: %d)", operation, rpcErr.Message, rpcErr.Code))
+	return fmt.Errorf("%s error: %s (code: %d)", operation, rpcErr.Message, rpcErr.Code)
 }
 
 func responseID(id json.RawMessage) string {
@@ -312,17 +297,4 @@ func responseID(id json.RawMessage) string {
 		return text
 	}
 	return string(id)
-}
-
-// toolCallError converts a JSON-RPC error envelope into a ToolCallRPCError,
-// keeping the server's error data available through errors.As.
-func (r *rpcResponse) toolCallError(operation string) error {
-	if len(r.Error) == 0 {
-		return nil
-	}
-	var rpcErr ToolCallRPCError
-	if err := json.Unmarshal(r.Error, &rpcErr); err != nil {
-		return r.httpStatus.wrap(fmt.Errorf("failed to parse error response: %w", err))
-	}
-	return r.httpStatus.wrap(fmt.Errorf("%s: %w", operation, &rpcErr))
 }
