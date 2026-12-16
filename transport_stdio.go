@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -549,19 +550,19 @@ func (t *stdioClientTransport) close() error {
 
 	// Close pipes
 	if t.stdin != nil {
-		if err := t.stdin.Close(); err != nil {
+		if err := t.stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 			errs = append(errs, fmt.Errorf("failed to close stdin: %w", err))
 		}
 	}
 
 	if t.stdout != nil {
-		if err := t.stdout.Close(); err != nil {
+		if err := t.stdout.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 			errs = append(errs, fmt.Errorf("failed to close stdout: %w", err))
 		}
 	}
 
 	if t.stderr != nil {
-		if err := t.stderr.Close(); err != nil {
+		if err := t.stderr.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 			errs = append(errs, fmt.Errorf("failed to close stderr: %w", err))
 		}
 	}
@@ -576,11 +577,9 @@ func (t *stdioClientTransport) close() error {
 		select {
 		case <-t.done:
 			t.logger.Debugf("Process terminated gracefully")
-			if err := killStdioProcessGroups(childPGIDs); err != nil {
-				errs = append(errs, fmt.Errorf("failed to clean child groups: %w", err))
-			}
-			if err := killStdioProcess(t.process, t.pgid); err != nil {
-				errs = append(errs, fmt.Errorf("failed to clean process group: %w", err))
+			// Wait has reaped the process, but its group may still contain children.
+			if err := killStdioProcessGroups(append(childPGIDs, t.pgid)); err != nil {
+				errs = append(errs, fmt.Errorf("failed to clean process groups: %w", err))
 			}
 		case <-time.After(5 * time.Second):
 			// Force kill.
