@@ -520,6 +520,23 @@ client, err := mcp.NewClient(
 | `WithClientLogger` | Custom logger for client | Default logger |
 | `WithClientPath` | Set custom client path | Server path |
 | `WithHTTPReqHandler` | Use custom HTTP request handler | Default handler |
+| `WithHTTPHeaders` | Set custom HTTP headers on all client requests | Empty `http.Header` |
+| `WithServiceName` | Set service name passed to custom HTTP handlers | `""` |
+| `WithHTTPReqHandlerOption` | Pass options to custom `HTTPReqHandler` implementations | Empty slice |
+| `WithHTTPBeforeRequest` | Register a callback invoked before each HTTP request | `nil` |
+| `WithSendEmptyToolArguments` | Include `"arguments": {}` when calling a tool with empty args | `false` |
+
+For public keyless Streamable HTTP endpoints that require explicit client identification headers (for example `https://healthvietnam.com/mcp`, serving 12 read-only clinical calculator and multilingual medical directory tools), pass `WithHTTPHeaders`:
+
+```go
+headers := http.Header{}
+headers.Set("User-Agent", "trpc-mcp-go-client/1.0")
+client, err := mcp.NewClient(
+    "https://healthvietnam.com/mcp",
+    mcp.Implementation{Name: "my-mcp-client", Version: "1.0.0"},
+    mcp.WithHTTPHeaders(headers),
+)
+```
 
 ## Advanced Features
 
